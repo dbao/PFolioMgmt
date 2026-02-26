@@ -119,48 +119,13 @@ def fetch_prices(symbol: str, start: str, end: str) -> Dict[date, Dict[str, floa
         }
     return ohlcv_map
 
-
-def _build_character_string(ticker: str, info: Dict[str, Any]) -> Optional[str]:
-    name = info.get("shortName") or info.get("longName")
-    sector = info.get("sector")
-    industry = info.get("industry")
-    summary = info.get("longBusinessSummary")
-    if not (name or sector or industry or summary):
-        return None
-    parts = [f"{ticker} {name}".strip() if name else ticker]
-    if sector:
-        parts.append(sector)
-    if industry:
-        parts.append(industry)
-    if summary:
-        clean_summary = " ".join(summary.split())
-        parts.append(clean_summary[:300])
-    return " | ".join(parts)
-
-
-# def update_portfolio_character_strings(portfolio_path: str) -> None:
-#     with open(portfolio_path, "r", encoding="utf-8") as f:
-#         portfolio = json.load(f)
-#     for sub in portfolio.get("sub_portfolios", []):
-#         for holding in sub.get("holdings", []):
-#             ticker = holding.get("ticker")
-#             if not ticker:
-#                 holding["character_string"] = None
-#                 continue
-#             yf_ticker = ticker
-#             if holding.get("asset_class", "").lower() == "crypto" and "-" not in ticker:
-#                 yf_ticker = f"{ticker}-USD"
-#             try:
-#                 info = yf.Ticker(yf_ticker).info
-#             except Exception:
-#                 info = {}
-#             holding["character_string"] = _build_character_string(ticker, info)
-#     with open(portfolio_path, "w", encoding="utf-8") as f:
-#         json.dump(portfolio, f, indent=2)
-
-
 def _safe_symbol(symbol: str) -> str:
     return "".join([c.lower() if c.isalnum() else "_" for c in symbol]).strip("_")
+
+
+def _normalise_prefix(prefix: str) -> str:
+    prefix = (prefix or "").strip()
+    return f"{prefix}-" if prefix else ""
 
 
 def _latest_pickle_date(pkl_path: str) -> Optional[date]:
@@ -185,7 +150,7 @@ def _latest_pickle_date(pkl_path: str) -> Optional[date]:
     return max(valid_dates)
 
 
-def _load_portfolio_symbols(portfolio_path: str) -> List[Dict[str, Any]]:
+def load_portfolio_symbols(portfolio_path: str) -> List[Dict[str, Any]]:
     portfolio = pd.read_csv(portfolio_path)
     portfolio.columns = [str(col).strip().upper() for col in portfolio.columns]
 
@@ -374,18 +339,30 @@ def main(
     symbol: Optional[str] = typer.Option(
         None, "--symbol", "-s", help="Ticker symbol, e.g., TSLA"
     ),
-    start: str = typer.Option(..., "--start-date", "-st", help="YYYY-MM-DD start date"),
-    end: str = typer.Option(..., "--end-date", "-et", help="YYYY-MM-DD end date"),
-    output: str = typer.Option(
-        "data/input_data/equity_data.pkl",
+    start_time: str = typer.Option(
+        ...,
+        "--start-time",
+        "--start-date",
+        "-st",
+        help="YYYY-MM-DD start date",
+    ),
+    end_time: str = typer.Option(
+        ...,
+        "--end-time",
+        "--end-date",
+        "-et",
+        help="YYYY-MM-DD end date",
+    ),
+    prefix: str = typer.Option(
+        "",
+        "--prefix",
+        help="Optional filename prefix for portfolio-trades.csv lookup only. Market-data pickle filenames are shared (not prefixed).",
+    ),
+    output_dir: str = typer.Option(
+        os.path.join("data", "input_data"),
         "--output",
         "-o",
-        help="Path to write equity_data.pkl",
-    ),
-    output_dir: Optional[str] = typer.Option(
-        None,
-        "--output-dir",
-        help="Directory to write per-symbol equity_data_<symbol>.pkl files",
+        help="Path to write equity-data-{ticker}.pkl",
     ),
     update: bool = typer.Option(
         False,
@@ -393,25 +370,27 @@ def main(
         "-u",
         help="If true, merge new data into an existing equity_data.pkl instead of overwriting.",
     ),
-    portfolio_path: Optional[str] = typer.Option(
-        None,
+    portfolio_file: Optional[str] = typer.Option(
+        "{prefix}portfolio-trades.csv",
+        "--portfolio-file",
         "--portfolio-path",
         "-p",
-        help="Optional portfolio-trades.csv path to update character_string entries",
+        help="Optional portfolio-trades.csv path (alias: --portfolio-path). Default uses portfolio-trades.csv with {prefix} placeholder for optional filename prefix. If provided, --symbol is ignored and tickers will be read from the file.",
     ),
 ):
-    start_dt = datetime.strptime(start, "%Y-%m-%d").date()
-    end_dt = datetime.strptime(end, "%Y-%m-%d").date()
-    if not output_dir:
-        output_dir = "data/input_data"
-    if portfolio_path and output_dir:
-        holdings = _load_portfolio_symbols(portfolio_path)
+    prefix = _normalise_prefix(prefix)
+    start_dt = datetime.strptime(start_time, "%Y-%m-%d").date()
+    end_dt = datetime.strptime(end_time, "%Y-%m-%d").date()
+    if portfolio_file and output_dir:
+        portfolio_path = os.path.join(output_dir, portfolio_file.format(prefix=prefix))
+        holdings = load_portfolio_symbols(portfolio_path)
         for holding in holdings:
             cur_symbol = holding.get("ticker")
             if not cur_symbol:
                 continue
             safe_symbol = _safe_symbol(cur_symbol)
-            output_path = os.path.join(output_dir, f"equity_data_{safe_symbol}.pkl")
+            # Market data is a shared cache by ticker across portfolios.
+            output_path = os.path.join(output_dir, f"equity-data-{safe_symbol}.pkl")
 
             fetch_start_dt = start_dt
             fetch_end_dt = min(end_dt, date.today())
@@ -456,35 +435,10 @@ def main(
             with open(output_path, "wb") as f:
                 pickle.dump(env, f)
             typer.echo(f"Saved equity data to {output_path}")
-        # if str(portfolio_path).lower().endswith(".json"):
-        #     typer.echo(f"Updating portfolio character_string in {portfolio_path}")
-        #     update_portfolio_character_strings(portfolio_path)
         return
 
     if not symbol:
         raise typer.BadParameter("Missing option '--symbol' / '-s'.")
-
-    # typer.echo(f"Fetching price for {symbol} {start} to {end}")
-    # prices = fetch_prices(symbol, start, end)
-    # typer.echo(f"Fetching Alpaca news for {symbol}")
-    # news = fetch_alpaca_news(symbol, start_dt, end_dt)
-    # typer.echo(f"Fetching SEC filings for {symbol}")
-    # filings = fetch_sec_filings(symbol, start_dt, end_dt)
-    # env = build_env_data(symbol, start_dt, end_dt, prices, news, filings)
-
-    # os.makedirs(os.path.dirname(output), exist_ok=True)
-    # if update and os.path.exists(output):
-    #     typer.echo(f"Updating existing {output}")
-    #     with open(output, "rb") as f:
-    #         existing = pickle.load(f)
-    #     existing.update(env)
-    #     env = dict(sorted(existing.items()))
-    # with open(output, "wb") as f:
-    #     pickle.dump(env, f)
-    # typer.echo(f"Saved env data to {output}")
-    # if portfolio_path:
-    #     typer.echo(f"Updating portfolio character_string in {portfolio_path}")
-    #     update_portfolio_character_strings(portfolio_path)
 
 
 if __name__ == "__main__":

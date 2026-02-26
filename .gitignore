@@ -27,6 +27,7 @@ FinQuant.egg-info/*
 # bkup files #
 ##############
 **/bkup-files
+**/backup
 
 ###############
 # latex files #
@@ -45,8 +46,12 @@ FinQuant.egg-info/*
 __pycache__/
 *.pyc
 .DS_Store
-data/input_data/equity_data_*.pkl
-data/output_data/*.csv
+data/input_data/*.pkl
+data/output_data/*
+tex/*
+data/logs/*
+data/model/*
+
 # Backups
 *.bak
 EOF

@@ -17,6 +17,7 @@ $(DOCDIR:%=clean-%)
 SEARCH=
 
 .PHONY: test
+.PHONY: test-fast
 .PHONY: doc
 .PHONY: EXAMPLEFILES $(EXAMPLEFILES)
 .PHONY: cleandirs $(CLEANDIRS)
@@ -28,6 +29,13 @@ all: clean
 test:copyexamples
 	@echo "Running tests"
 	@$(MAKE) -C $(TESTDIR)
+
+test-fast:
+	@echo "Running fast regression tests"
+	@$(PYTHON) -m pytest -q \
+		tests/test_trade_history.py \
+		tests/test_cash_performance.py \
+		tests/test_prefix_paths.py
 
 copyexamples: $(EXAMPLEFILES)
 $(EXAMPLEFILES):
@@ -53,4 +61,3 @@ $(CLEANDIRS):
 search:
 	@echo "searching all python files for $(SEARCH):"
 	@find . \( -name "*.py" -o -name "README.tex.md" \) -not -path "./*/bkup-files/*" -not -path "./docs/build/*" -not -path "./build/*" | xargs grep -i --color=auto $(SEARCH)
-
