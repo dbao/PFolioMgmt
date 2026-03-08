@@ -25,3 +25,4 @@ langchain-community >= 0.0.15
 torch >=2.4.0, <3.0.0
 transformers >= 4.37.2
 sentence-transformers >= 2.5.1
+vaderSentiment >= 3.3.2

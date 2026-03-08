@@ -52,7 +52,12 @@ def test_cash_total_and_performance_pipeline(tmp_path):
         portfolio_daily=pf_daily,
         output_file=str(cash_daily_path),
     )
-    assert list(cash_daily.columns) == ["DATE", "CASH_BALANCE"]
+    assert list(cash_daily.columns) == [
+        "DATE",
+        "CASH_BALANCE",
+        "CREATED_TIME",
+        "MODIFIED_TIME",
+    ]
     assert cash_daily["DATE"].tolist() == [
         pd.Timestamp("2026-01-02"),
         pd.Timestamp("2026-01-03"),
@@ -72,6 +77,8 @@ def test_cash_total_and_performance_pipeline(tmp_path):
         "TOTAL_VALUE",
         "INVESTED_WEIGHT",
         "CASH_WEIGHT",
+        "CREATED_TIME",
+        "MODIFIED_TIME",
     ]
     # Day 1 positions=200, cash=800, total=1000
     assert abs(total_daily.loc[0, "POSITIONS_VALUE"] - 200.0) <= 1e-15
@@ -93,6 +100,8 @@ def test_cash_total_and_performance_pipeline(tmp_path):
         "CUM_RETURN",
         "HIGH_WATERMARK",
         "DRAWDOWN",
+        "CREATED_TIME",
+        "MODIFIED_TIME",
     ]
     assert abs(perf_daily.loc[0, "DAILY_PNL"] - 0.0) <= 1e-15
     assert abs(perf_daily.loc[1, "DAILY_PNL"] - 50.0) <= 1e-15
@@ -128,7 +137,7 @@ def test_sync_cash_ledger_with_trades(tmp_path):
             "TYPE": ["STOCK", "STOCK"],
             "ACTION": ["BUY", "SELL"],
             "QUANTITY": [2, 1],
-            "BOUGHT/SOLD PRICE": [100.0, 120.0],
+            "TX_PRICE": [100.0, 120.0],
         }
     )
 
@@ -156,3 +165,39 @@ def test_sync_cash_ledger_with_trades(tmp_path):
     assert "BUY_SETTLEMENT" in text
     assert "-200.00" in text
     assert "820.00" in text
+
+
+def test_sync_cash_ledger_with_trades_tx_price_column(tmp_path):
+    cash_ledger = pd.DataFrame(
+        {
+            "DATE": ["2026-01-01"],
+            "CURRENCY": ["USD"],
+            "EVENT": ["DEPOSIT"],
+            "AMOUNT": [1000.0],
+            "SOURCE": ["MANUAL"],
+            "NOTE": ["Initial funding"],
+        }
+    )
+    trades = pd.DataFrame(
+        {
+            "DATE": ["2026-01-02", "2026-01-03"],
+            "EQUITY": ["AAA", "AAA"],
+            "TYPE": ["STOCK", "STOCK"],
+            "ACTION": ["BUY", "SELL"],
+            "QUANTITY": [2, 1],
+            "TX_PRICE": [100.0, 120.0],
+        }
+    )
+
+    output_path = tmp_path / "cash-ledger-tx-price.csv"
+    merged = sync_cash_ledger_with_trades(
+        cash_ledger=cash_ledger, trades=trades, output_file=str(output_path)
+    )
+
+    # Running balance: 1000 -> 800 -> 920
+    expected_balances = [1000.0, 800.0, 920.0]
+    assert all(
+        abs(float(got) - exp) <= 1e-15
+        for got, exp in zip(merged["BALANCE_AFTER"].tolist(), expected_balances)
+    )
+    assert output_path.exists()

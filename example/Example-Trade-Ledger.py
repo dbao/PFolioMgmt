@@ -7,6 +7,7 @@ then builds a normal ``Portfolio`` object for analytics/optimisation.
 """
 
 import pathlib
+import argparse
 import sys
 
 import pandas as pd
@@ -19,11 +20,25 @@ if str(ROOT) not in sys.path:
 from finquant.portfolio import build_portfolio_from_trades
 from example.example_data_utils import load_trade_ledger_example_data
 
+parser = argparse.ArgumentParser(
+    description="Reconstruct portfolio history from trade-ledger and market-data files."
+)
+parser.add_argument(
+    "--prefix",
+    default="",
+    help="Optional portfolio prefix, e.g. 'pf1' for pf1-portfolio-trades.csv",
+)
+args = parser.parse_args()
+PREFIX = str(args.prefix).strip()
+
 INPUT_DIR = DATA_DIR / "input_data"
-output_path = INPUT_DIR / "portfolio-daily.csv"
+output_name = "portfolio-daily.csv"
+if PREFIX:
+    output_name = f"{PREFIX}-portfolio-daily.csv"
+output_path = INPUT_DIR / output_name
 
 # Load from the trade ledger and per-ticker market-data pickle files.
-trades_df, _, prices_df = load_trade_ledger_example_data(root=ROOT)
+trades_df, _, prices_df = load_trade_ledger_example_data(root=ROOT, prefix=PREFIX)
 
 pf = build_portfolio_from_trades(
     trades=trades_df,

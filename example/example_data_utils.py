@@ -42,14 +42,38 @@ def _active_symbols_from_trades(trades_df: pd.DataFrame) -> List[str]:
 
 
 def load_price_history_from_pickles(
-    tickers: List[str], input_dir: Path, drop_incomplete_rows: bool = True
+    tickers: List[str],
+    input_dir: Path,
+    drop_incomplete_rows: bool = True,
+    prefix: str = "",
 ) -> pd.DataFrame:
     """Load a wide close-price DataFrame from per-ticker env pickle files."""
     series_by_ticker: Dict[str, pd.Series] = {}
+    prefix = str(prefix).strip()
     for ticker in tickers:
-        pkl_path = input_dir / f"equity_data_{ticker.lower()}.pkl"
-        if not pkl_path.exists():
-            raise FileNotFoundError(f"Missing pickle file for {ticker}: {pkl_path}")
+        candidate_names = [
+            # current shared naming
+            f"equity-data-{ticker.lower()}.pkl",
+            # legacy shared naming
+            f"equity_data_{ticker.lower()}.pkl",
+        ]
+        if prefix:
+            # backward-compatible prefixed naming
+            candidate_names.extend(
+                [
+                    f"{prefix}-equity-data-{ticker.lower()}.pkl",
+                    f"{prefix}-equity_data_{ticker.lower()}.pkl",
+                ]
+            )
+        pkl_path = next(
+            (input_dir / name for name in candidate_names if (input_dir / name).exists()),
+            None,
+        )
+        if pkl_path is None:
+            raise FileNotFoundError(
+                f"Missing pickle file for {ticker}. Tried: "
+                + ", ".join(str(input_dir / name) for name in candidate_names)
+            )
         with open(pkl_path, "rb") as f:
             data = pickle.load(f)
         rows: Dict[pd.Timestamp, float] = {}
@@ -72,6 +96,7 @@ def load_price_history_from_pickles(
 
 def load_trade_ledger_example_data(
     root: Path | None = None,
+    prefix: str = "",
 ) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """Return ``(trades_df, df_pf, df_data)`` for the examples.
 
@@ -81,7 +106,14 @@ def load_trade_ledger_example_data(
     """
     project_root = (root or Path(__file__).resolve().parent.parent).resolve()
     input_dir = project_root / "data" / "input_data"
-    trades_path = input_dir / "portfolio-trades.csv"
+    prefix = str(prefix).strip()
+    trades_name = "portfolio-trades.csv"
+    if prefix:
+        trades_name = f"{prefix}-portfolio-trades.csv"
+    trades_path = input_dir / trades_name
+    if not trades_path.exists() and prefix:
+        # Fallback to default shared sample name when prefixed file is absent.
+        trades_path = input_dir / "portfolio-trades.csv"
     if not trades_path.exists():
         # Backward-compatible fallback for older sample data naming such as
         # "<prefix>-portfolio-trades.csv".
@@ -99,7 +131,9 @@ def load_trade_ledger_example_data(
     trades_df = trades_df[
         trades_df["EQUITY"].astype(str).str.strip().str.upper().isin(tickers)
     ].copy()
-    df_data = load_price_history_from_pickles(tickers=tickers, input_dir=input_dir)
+    df_data = load_price_history_from_pickles(
+        tickers=tickers, input_dir=input_dir, prefix=prefix
+    )
 
     portfolio_daily = reconstruct_portfolio_history(trades=trades_df, data=df_data)
     latest_date = portfolio_daily["DATE"].max()

@@ -10,6 +10,7 @@
 # <codecell>
 
 import datetime
+import argparse
 import pathlib
 import sys
 
@@ -23,6 +24,17 @@ if str(ROOT) not in sys.path:
 from finquant.portfolio import build_portfolio
 from example.example_data_utils import load_trade_ledger_example_data
 
+parser = argparse.ArgumentParser(
+    description="Build a FinQuant portfolio from local trade-ledger and market-data files."
+)
+parser.add_argument(
+    "--prefix",
+    default="",
+    help="Optional portfolio prefix, e.g. 'pf1' for pf1-portfolio-trades.csv",
+)
+args = parser.parse_args()
+PREFIX = str(args.prefix).strip()
+
 # <markdowncell>
 
 # ### Get data from disk/file
@@ -35,7 +47,7 @@ from example.example_data_utils import load_trade_ledger_example_data
 # close-price DataFrame (df_data) from:
 #   - data/input_data/portfolio-trades.csv
 #   - data/input_data/equity_data_<ticker>.pkl
-_, df_pf, df_data = load_trade_ledger_example_data(root=ROOT)
+_, df_pf, df_data = load_trade_ledger_example_data(root=ROOT, prefix=PREFIX)
 
 # <markdowncell>
 

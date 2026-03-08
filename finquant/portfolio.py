@@ -1482,6 +1482,14 @@ def _normalise_trades_df(trades: pd.DataFrame) -> pd.DataFrame:
 
     dfr = trades.copy(deep=True)
     dfr.columns = [str(col).strip().upper() for col in dfr.columns.tolist()]
+    # Accept common TX_PRICE header variants and map them to canonical name.
+    rename_map: Dict[str, str] = {}
+    for col in dfr.columns.tolist():
+        compact = "".join(ch for ch in col if ch.isalnum())
+        if compact == "TXPRICE":
+            rename_map[col] = "TX_PRICE"
+    if rename_map:
+        dfr.rename(columns=rename_map, inplace=True)
     required_cols = {"DATE", "EQUITY", "TYPE", "ACTION", "QUANTITY"}
     missing = sorted(required_cols - set(dfr.columns))
     if missing:
@@ -1622,20 +1630,15 @@ def reconstruct_portfolio_history(
     portfolio_daily = pd.DataFrame.from_records(records)
     portfolio_daily.sort_values(["DATE", "EQUITY"], inplace=True)
     portfolio_daily.reset_index(drop=True, inplace=True)
+    portfolio_daily = _ensure_audit_columns(portfolio_daily)
 
     if output_file is not None:
-        portfolio_daily_to_write = portfolio_daily.copy(deep=True)
-        # Apply display formatting only to the written CSV; keep in-memory values numeric.
-        for col in ["CLOSE", "MARKET_VALUE"]:
-            if col in portfolio_daily_to_write.columns:
-                portfolio_daily_to_write[col] = portfolio_daily_to_write[col].map(
-                    lambda x: f"{float(x):.2f}"
-                )
-        if "WEIGHT" in portfolio_daily_to_write.columns:
-            portfolio_daily_to_write["WEIGHT"] = portfolio_daily_to_write["WEIGHT"].map(
-                lambda x: f"{float(x):.4f}"
-            )
-        portfolio_daily_to_write.to_csv(output_file, index=False)
+        _write_formatted_csv(
+            portfolio_daily,
+            output_file,
+            two_dec_cols=["CLOSE", "MARKET_VALUE"],
+            four_dec_cols=["WEIGHT"],
+        )
 
     return portfolio_daily
 
@@ -1675,7 +1678,7 @@ def _write_formatted_csv(
     four_dec_cols: Optional[List[str]] = None,
 ) -> None:
     """Write a CSV with display formatting while preserving in-memory precision."""
-    to_write = df.copy(deep=True)
+    to_write = _ensure_audit_columns(df)
     for col in (two_dec_cols or []):
         if col in to_write.columns:
             to_write[col] = to_write[col].map(lambda x: f"{float(x):.2f}")
@@ -1683,6 +1686,57 @@ def _write_formatted_csv(
         if col in to_write.columns:
             to_write[col] = to_write[col].map(lambda x: f"{float(x):.4f}")
     to_write.to_csv(output_file, index=False)
+
+
+def _current_audit_time() -> str:
+    """Return an ISO-like UTC timestamp used for CSV audit metadata."""
+    return pd.Timestamp.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _ensure_audit_columns(df: pd.DataFrame) -> pd.DataFrame:
+    """Ensure dataframe has ``CREATED_TIME`` and ``MODIFIED_TIME`` string columns."""
+    if not isinstance(df, pd.DataFrame):
+        raise TypeError("Error: df must be a pandas.DataFrame.")
+    out = df.copy(deep=True)
+    now_ts = _current_audit_time()
+
+    created_series = None
+    for candidate in ["CREATED_TIME", "created_time", "CREATED_DATE", "created_date"]:
+        if candidate in out.columns:
+            created_series = out[candidate]
+            break
+    if created_series is None:
+        created_series = pd.Series([now_ts] * len(out), index=out.index, dtype="object")
+    created_series = created_series.fillna("").astype(str).str.strip().replace("", now_ts)
+
+    modified_series = None
+    for candidate in ["MODIFIED_TIME", "modified_time", "MODIFIED_DATE", "modified_date"]:
+        if candidate in out.columns:
+            modified_series = out[candidate]
+            break
+    if modified_series is None:
+        modified_series = pd.Series([now_ts] * len(out), index=out.index, dtype="object")
+    modified_series = (
+        modified_series.fillna("").astype(str).str.strip().replace("", now_ts)
+    )
+
+    out.drop(
+        columns=[
+            "CREATED_TIME",
+            "created_time",
+            "CREATED_DATE",
+            "created_date",
+            "MODIFIED_TIME",
+            "modified_time",
+            "MODIFIED_DATE",
+            "modified_date",
+        ],
+        inplace=True,
+        errors="ignore",
+    )
+    out["CREATED_TIME"] = created_series.values
+    out["MODIFIED_TIME"] = modified_series.values
+    return out
 
 
 def sync_cash_ledger_with_trades(
@@ -1698,7 +1752,7 @@ def sync_cash_ledger_with_trades(
     - regenerate ``AUTO_TRADES`` settlement rows from the trade ledger
     - recompute ``BALANCE_AFTER`` as cumulative cash balance over sorted rows
 
-    Trade settlement amounts are computed from ``QUANTITY * BOUGHT/SOLD PRICE``:
+    Trade settlement amounts are computed from ``QUANTITY * TX_PRICE``.
     - BUY  -> negative cash amount (``BUY_SETTLEMENT``)
     - SELL -> positive cash amount (``SELL_SETTLEMENT``)
     """
@@ -1712,17 +1766,17 @@ def sync_cash_ledger_with_trades(
     cash_df = _normalise_cash_ledger_df(cash_df)
     trade_df = _normalise_trades_df(trades_df)
     trade_df.columns = [str(col).strip().upper() for col in trade_df.columns.tolist()]
-    if "BOUGHT/SOLD PRICE" not in trade_df.columns:
+    if "TX_PRICE" not in trade_df.columns:
         raise ValueError(
-            "Error: trades must contain 'BOUGHT/SOLD PRICE' to generate cash settlements."
+            "Error: trades must contain 'TX_PRICE' "
+            "to generate cash settlements."
         )
-    trade_df["BOUGHT/SOLD PRICE"] = pd.to_numeric(
-        trade_df["BOUGHT/SOLD PRICE"], errors="coerce"
-    )
-    if trade_df["BOUGHT/SOLD PRICE"].isna().any():
-        bad_rows = trade_df.loc[trade_df["BOUGHT/SOLD PRICE"].isna(), ["DATE", "EQUITY"]]
+
+    trade_df["PRICE_EFFECTIVE"] = pd.to_numeric(trade_df["TX_PRICE"], errors="coerce")
+    if trade_df["PRICE_EFFECTIVE"].isna().any():
+        bad_rows = trade_df.loc[trade_df["PRICE_EFFECTIVE"].isna(), ["DATE", "EQUITY"]]
         raise ValueError(
-            "Error: missing/invalid 'BOUGHT/SOLD PRICE' in trade rows: "
+            "Error: missing/invalid 'TX_PRICE' in trade rows: "
             + ", ".join(
                 [
                     f"{row.EQUITY} on {pd.Timestamp(row.DATE).date()}"
@@ -1751,23 +1805,34 @@ def sync_cash_ledger_with_trades(
         "SOURCE",
         "NOTE",
         "BALANCE_AFTER",
+        "CREATED_TIME",
+        "MODIFIED_TIME",
     ]
     for col in expected_cols:
         if col not in manual_rows.columns:
             manual_rows[col] = np.nan
     manual_rows["CURRENCY"] = manual_rows["CURRENCY"].fillna(cur).astype(str).str.upper()
     manual_rows["SOURCE"] = manual_rows["SOURCE"].replace("", "MANUAL")
+    manual_rows["CREATED_TIME"] = (
+        manual_rows["CREATED_TIME"].fillna("").astype(str).str.strip()
+    )
+    manual_rows["MODIFIED_TIME"] = (
+        manual_rows["MODIFIED_TIME"].fillna("").astype(str).str.strip()
+    )
+    now_audit = _current_audit_time()
+    manual_rows.loc[manual_rows["CREATED_TIME"] == "", "CREATED_TIME"] = now_audit
+    manual_rows["MODIFIED_TIME"] = now_audit
 
     auto_rows = pd.DataFrame()
     if not trade_df.empty:
         auto_rows = trade_df.loc[
-            :, ["DATE", "EQUITY", "QUANTITY", "ACTION", "BOUGHT/SOLD PRICE"]
+            :, ["DATE", "EQUITY", "QUANTITY", "ACTION", "PRICE_EFFECTIVE"]
         ].copy()
         auto_rows["CURRENCY"] = cur
         auto_rows["EVENT"] = np.where(
             auto_rows["ACTION"] == "BUY", "BUY_SETTLEMENT", "SELL_SETTLEMENT"
         )
-        auto_rows["PRICE"] = auto_rows["BOUGHT/SOLD PRICE"].astype(float)
+        auto_rows["PRICE"] = auto_rows["PRICE_EFFECTIVE"].astype(float)
         gross = auto_rows["QUANTITY"].astype(float) * auto_rows["PRICE"].astype(float)
         auto_rows["AMOUNT"] = np.where(auto_rows["ACTION"] == "BUY", -gross, gross)
         auto_rows["SOURCE"] = "AUTO_TRADES"
@@ -1778,6 +1843,8 @@ def sync_cash_ledger_with_trades(
             + " from portfolio_trades"
         )
         auto_rows["BALANCE_AFTER"] = np.nan
+        auto_rows["CREATED_TIME"] = now_audit
+        auto_rows["MODIFIED_TIME"] = now_audit
         auto_rows = auto_rows.loc[:, expected_cols]
 
     merged = pd.concat([manual_rows.loc[:, expected_cols], auto_rows], ignore_index=True)
@@ -1793,6 +1860,7 @@ def sync_cash_ledger_with_trades(
     merged["BALANCE_AFTER"] = merged["AMOUNT"].cumsum()
     merged.drop(columns=["_source_order", "_row_order"], inplace=True)
     merged.reset_index(drop=True, inplace=True)
+    merged = _ensure_audit_columns(merged)
 
     if output_file is not None:
         _write_formatted_csv(
@@ -1860,6 +1928,7 @@ def compute_cash_balance_daily(
 
     result = pf_dates.merge(daily_cash, on="DATE", how="left")
     result["CASH_BALANCE"] = result["CASH_BALANCE"].ffill().fillna(0.0)
+    result = _ensure_audit_columns(result)
 
     if output_file is not None:
         _write_formatted_csv(result, output_file, two_dec_cols=["CASH_BALANCE"])
@@ -1912,6 +1981,7 @@ def build_portfolio_total_daily(
     total["CASH_WEIGHT"] = np.where(
         total["TOTAL_VALUE"] != 0.0, total["CASH_BALANCE"] / total["TOTAL_VALUE"], 0.0
     )
+    total = _ensure_audit_columns(total)
 
     if output_file is not None:
         _write_formatted_csv(
@@ -1966,6 +2036,7 @@ def build_performance_daily(
         (total_df["TOTAL_VALUE"] / perf["HIGH_WATERMARK"]) - 1.0,
         0.0,
     )
+    perf = _ensure_audit_columns(perf)
 
     if output_file is not None:
         _write_formatted_csv(

@@ -21,7 +21,7 @@ def _sample_trades():
             "TYPE": ["STOCK", "STOCK", "STOCK"],
             "ACTION": ["BUY", "BUY", "SELL"],
             "QUANTITY": [10, 20, 5],
-            "BOUGHT/SOLD PRICE": [100.0, 55.0, 120.0],
+            "TX_PRICE": [100.0, 55.0, 120.0],
         }
     )
 
@@ -44,6 +44,8 @@ def test_reconstruct_portfolio_history(tmp_path):
         "CLOSE",
         "MARKET_VALUE",
         "WEIGHT",
+        "CREATED_TIME",
+        "MODIFIED_TIME",
     ]
     # Day 1: only GOOG (10 * 100)
     d1 = daily[daily["DATE"] == pd.Timestamp("2025-01-01")]

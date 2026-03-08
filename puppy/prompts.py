@@ -31,7 +31,7 @@ test_momentum_explanation = """The information below provides a summary of stock
         """
 
 def _load_prompt_file(filename: str, fallback: str) -> str:
-    path = os.path.join("prompts", filename)
+    path = os.path.join("data", "config", filename)
     if os.path.exists(path):
         with open(path, "r", encoding="utf-8") as f:
             return f.read()

@@ -47,7 +47,7 @@ def test_prefix_helpers_are_consistent():
     )
 
 
-def test_daily_update_prefers_shared_dash_pickle_and_drops_incomplete_rows(tmp_path):
+def test_daily_update_prefers_shared_dash_pickle_and_keeps_sparse_rows(tmp_path):
     daily_update = _load_script_module(
         "test_daily_portfolio_update_dash", "scripts/daily_portfolio_update.py"
     )
@@ -58,7 +58,7 @@ def test_daily_update_prefers_shared_dash_pickle_and_drops_incomplete_rows(tmp_p
     }
     env_dis = {
         pd.Timestamp("2026-01-02").date(): {"close": {"DIS": 50.0}},
-        # Missing DIS close on 2026-01-03 to verify strict dropna behavior.
+        # Missing DIS close on 2026-01-03 to verify sparse row is preserved.
         pd.Timestamp("2026-01-03").date(): {"close": {}},
     }
 
@@ -72,10 +72,11 @@ def test_daily_update_prefers_shared_dash_pickle_and_drops_incomplete_rows(tmp_p
     )
 
     assert list(prices.columns) == ["MCD", "DIS"]
-    # Incomplete 2026-01-03 row should be dropped.
-    assert prices.index.tolist() == [pd.Timestamp("2026-01-02")]
+    # Sparse 2026-01-03 row should be preserved and forward-filled.
+    assert prices.index.tolist() == [pd.Timestamp("2026-01-02"), pd.Timestamp("2026-01-03")]
     assert abs(float(prices.loc[pd.Timestamp("2026-01-02"), "MCD"]) - 100.0) <= 1e-15
     assert abs(float(prices.loc[pd.Timestamp("2026-01-02"), "DIS"]) - 50.0) <= 1e-15
+    assert abs(float(prices.loc[pd.Timestamp("2026-01-03"), "DIS"]) - 50.0) <= 1e-15
 
 
 def test_daily_update_accepts_older_prefixed_dash_pickle_fallback(tmp_path):
@@ -146,7 +147,7 @@ def test_latest_expected_market_close_date_after_close_uses_today():
     assert got.isoformat() == "2026-02-25"
 
 
-def test_run_portfolio_prefix_formats_portfolio_path_and_passes_prefix(monkeypatch):
+def test_run_portfolio_prefix_formats_portfolio_path_and_passes_prefix(monkeypatch, tmp_path):
     calls = []
 
     llm_stub = ModuleType("llm_trading")
@@ -156,23 +157,27 @@ def test_run_portfolio_prefix_formats_portfolio_path_and_passes_prefix(monkeypat
 
     llm_stub.sim_func = _sim_func
 
-    update_stub = ModuleType("update_market_data")
-
-    def _load_portfolio_symbols(path):
-        calls.append(("load", path))
-        return [{"ticker": "MCD"}, {"ticker": "DIS"}]
-
-    update_stub.load_portfolio_symbols = _load_portfolio_symbols
-
     monkeypatch.setitem(sys.modules, "llm_trading", llm_stub)
-    monkeypatch.setitem(sys.modules, "update_market_data", update_stub)
     monkeypatch.syspath_prepend(str(SCRIPTS_DIR))
 
     run_portfolio = _load_script_module("test_run_portfolio", "scripts/run_portfolio.py")
+    # Disable pre-existing result coverage checks for deterministic assertions.
+    run_portfolio._existing_result_bounds = lambda prefix, ticker, run_mode: None
+
+    trades_dir = tmp_path / "input_data"
+    trades_dir.mkdir(parents=True, exist_ok=True)
+    trades_path = trades_dir / "acct-portfolio-trades.csv"
+    pd.DataFrame(
+        [
+            {"EQUITY": "MCD", "ACTION": "BUY", "QUANTITY": 10},
+            {"EQUITY": "DIS", "ACTION": "BUY", "QUANTITY": 5},
+            {"EQUITY": "SNOW", "ACTION": "TBD", "QUANTITY": 1},
+        ]
+    ).to_csv(trades_path, index=False)
 
     run_portfolio.main(
         prefix="acct",
-        portfolio_path="data/input_data/{prefix}portfolio-trades.csv",
+        portfolio_path=str(trades_dir / "{prefix}portfolio-trades.csv"),
         start_time="2026-01-01",
         end_time="2026-01-31",
         config_path="data/config/base.toml",
@@ -181,7 +186,6 @@ def test_run_portfolio_prefix_formats_portfolio_path_and_passes_prefix(monkeypat
         log_prompt=False,
     )
 
-    assert calls[0] == ("load", "data/input_data/acct-portfolio-trades.csv")
     sim_calls = [c for c in calls if c[0] == "sim"]
-    assert [c[1]["ticker"] for c in sim_calls] == ["MCD", "DIS"]
+    assert [c[1]["ticker"] for c in sim_calls] == ["DIS", "MCD", "SNOW"]
     assert all(c[1]["prefix"] == "acct" for c in sim_calls)

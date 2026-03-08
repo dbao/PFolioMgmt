@@ -19,7 +19,11 @@ if str(ROOT) not in sys.path:
 
 # set up
 load_dotenv()
-app = typer.Typer(name="puppy")
+app = typer.Typer(
+    name="llm_trading",
+    no_args_is_help=True,
+    help="LLM trading simulation CLI (train/test and checkpoint resume).",
+)
 warnings.filterwarnings("ignore")
 
 

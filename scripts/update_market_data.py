@@ -58,6 +58,7 @@ SEC_EXTRACT_ENDPOINT = (
 )
 TEN_K_ITEMS = ["7"]
 TEN_Q_ITEMS = ["part1item2"]
+SEC_SEARCH_SIZE = "20"
 
 app = typer.Typer()
 
@@ -170,26 +171,30 @@ def load_portfolio_symbols(portfolio_path: str) -> List[Dict[str, Any]]:
         .astype(str)
         .str.strip()
         .str.upper()
-        .replace({"BOUGHT": "BUY", "SOLD": "SELL"})
+        .replace({"BOUGHT": "BUY", "SOLD": "SELL", "TBD": "PAPER"})
     )
     df["QUANTITY"] = pd.to_numeric(df["QUANTITY"], errors="coerce")
 
-    # Keep only valid buy/sell rows with parseable quantity.
-    df = df[df["ACTION"].isin(["BUY", "SELL"])]
-    df = df[df["QUANTITY"].notna()]
-    if df.empty:
-        return []
+    # Active held symbols from BUY/SELL net quantity.
+    exec_df = df[df["ACTION"].isin(["BUY", "SELL"]) & df["QUANTITY"].notna()].copy()
+    held_grouped = pd.DataFrame(columns=["EQUITY", "TYPE", "SIGNED_QTY"])
+    if not exec_df.empty:
+        exec_df["SIGNED_QTY"] = exec_df["QUANTITY"].where(exec_df["ACTION"] == "BUY", -exec_df["QUANTITY"])
+        held_grouped = (
+            exec_df.groupby(["EQUITY", "TYPE"], as_index=False)["SIGNED_QTY"].sum()
+            .sort_values(["EQUITY", "TYPE"])
+            .reset_index(drop=True)
+        )
+        held_grouped = held_grouped[held_grouped["SIGNED_QTY"] > 0]
 
-    df["SIGNED_QTY"] = df["QUANTITY"].where(df["ACTION"] == "BUY", -df["QUANTITY"])
-    grouped = (
-        df.groupby(["EQUITY", "TYPE"], as_index=False)["SIGNED_QTY"].sum()
-        .sort_values(["EQUITY", "TYPE"])
-        .reset_index(drop=True)
-    )
-    grouped = grouped[grouped["SIGNED_QTY"] > 0]
+    # Paper-candidate symbols (legacy TBD and current PAPER).
+    paper_df = df[df["ACTION"] == "PAPER"].copy()
+    paper_df = paper_df[paper_df["QUANTITY"].notna() & (paper_df["QUANTITY"] > 0)]
 
     holdings: List[Dict[str, Any]] = []
-    for _, row in grouped.iterrows():
+    seen: set[str] = set()
+
+    for _, row in held_grouped.iterrows():
         ticker = str(row["EQUITY"])
         holding_type = str(row["TYPE"])
         asset_class = "equity" if holding_type == "STOCK" else "fund"
@@ -201,6 +206,23 @@ def load_portfolio_symbols(portfolio_path: str) -> List[Dict[str, Any]]:
                 "quantity": float(row["SIGNED_QTY"]),
             }
         )
+        seen.add(ticker)
+
+    for _, row in paper_df.drop_duplicates(subset=["EQUITY"], keep="last").iterrows():
+        ticker = str(row["EQUITY"])
+        if ticker in seen:
+            continue
+        holding_type = str(row["TYPE"])
+        asset_class = "equity" if holding_type == "STOCK" else "fund"
+        holdings.append(
+            {
+                "ticker": ticker,
+                "asset_class": asset_class,
+                "type": holding_type,
+                "quantity": float(row["QUANTITY"]),
+            }
+        )
+        seen.add(ticker)
     return holdings
 
 
@@ -249,30 +271,133 @@ def fetch_alpaca_news(symbol: str, start: date, end: date) -> Dict[date, List[st
     return news_by_date
 
 
-def _sec_search(symbol: str, form: str, token: str) -> List[Dict]:
+def _sec_search(symbol: str, form: str, token: str, start: date, end: date) -> List[Dict]:
+    start_s = start.isoformat()
+    end_s = end.isoformat()
     payload = {
         "query": {
-            "query_string": {"query": f'ticker:{symbol} AND formType:"{form}"'}
+            "query_string": {
+                "query": (
+                    f'ticker:{symbol} AND formType:"{form}" '
+                    f"AND filedAt:[{start_s} TO {end_s}]"
+                )
+            }
         },
         "from": "0",
-        "size": "50",
+        "size": SEC_SEARCH_SIZE,
         "sort": [{"filedAt": {"order": "desc"}}],
     }
     with httpx.Client() as client:
-        resp = client.post(SEC_ENDPOINT.format(token=token), json=payload, timeout=30.0)
-        resp.raise_for_status()
-        return resp.json().get("filings", [])
+        for attempt in range(3):
+            resp = client.post(
+                SEC_ENDPOINT.format(token=token), json=payload, timeout=50.0
+            )
+            if resp.status_code == 429:
+                wait_s = 2 ** (attempt + 1)
+                retry_after = resp.headers.get("retry-after")
+                x_rate_remaining = (
+                    resp.headers.get("x-ratelimit-remaining")
+                    or resp.headers.get("x-rate-limit-remaining")
+                )
+                x_rate_reset = (
+                    resp.headers.get("x-ratelimit-reset")
+                    or resp.headers.get("x-rate-limit-reset")
+                )
+                req_id = (
+                    resp.headers.get("x-request-id")
+                    or resp.headers.get("x-amzn-requestid")
+                )
+                body_snippet = (resp.text or "").strip().replace("\n", " ")[:300]
+                typer.echo(
+                    f"SEC search rate-limited (429) for {symbol} {form}; "
+                    f"retrying in {wait_s}s..."
+                )
+                typer.echo(
+                    f"SEC search debug: attempt={attempt+1}/3 "
+                    f"retry-after={retry_after} "
+                    f"remaining={x_rate_remaining} reset={x_rate_reset} "
+                    f"request_id={req_id} url={resp.request.url}"
+                )
+                if body_snippet:
+                    typer.echo(f"SEC search response body (trimmed): {body_snippet}")
+                time.sleep(wait_s)
+                continue
+            try:
+                resp.raise_for_status()
+            except httpx.HTTPStatusError as exc:
+                req_id = (
+                    resp.headers.get("x-request-id")
+                    or resp.headers.get("x-amzn-requestid")
+                )
+                body_snippet = (resp.text or "").strip().replace("\n", " ")[:500]
+                typer.echo(
+                    f"SEC search failed for {symbol} {form}: {exc}. Skipping filings."
+                )
+                typer.echo(
+                    f"SEC search debug: status={resp.status_code} "
+                    f"request_id={req_id} url={resp.request.url}"
+                )
+                if body_snippet:
+                    typer.echo(f"SEC search response body (trimmed): {body_snippet}")
+                return []
+            return resp.json().get("filings", [])
+    typer.echo(f"SEC search exhausted retries for {symbol} {form}. Skipping filings.")
+    return []
 
 
 def _sec_extract(url: str, token: str, items: List[str]) -> Optional[str]:
     with httpx.Client() as client:
         for item in items:
-            resp = client.get(
-                SEC_EXTRACT_ENDPOINT.format(url=url, token=token, item=item),
-                timeout=30.0,
-            )
-            if resp.status_code == 200 and resp.text:
-                return resp.text
+            for attempt in range(3):
+                resp = client.get(
+                    SEC_EXTRACT_ENDPOINT.format(url=url, token=token, item=item),
+                    timeout=30.0,
+                )
+                if resp.status_code == 429:
+                    wait_s = 2 ** (attempt + 1)
+                    retry_after = resp.headers.get("retry-after")
+                    x_rate_remaining = (
+                        resp.headers.get("x-ratelimit-remaining")
+                        or resp.headers.get("x-rate-limit-remaining")
+                    )
+                    x_rate_reset = (
+                        resp.headers.get("x-ratelimit-reset")
+                        or resp.headers.get("x-rate-limit-reset")
+                    )
+                    req_id = (
+                        resp.headers.get("x-request-id")
+                        or resp.headers.get("x-amzn-requestid")
+                    )
+                    body_snippet = (resp.text or "").strip().replace("\n", " ")[:300]
+                    typer.echo(
+                        f"SEC extract rate-limited (429) for item={item}; "
+                        f"retrying in {wait_s}s..."
+                    )
+                    typer.echo(
+                        f"SEC extract debug: attempt={attempt+1}/3 "
+                        f"retry-after={retry_after} "
+                        f"remaining={x_rate_remaining} reset={x_rate_reset} "
+                        f"request_id={req_id} url={resp.request.url}"
+                    )
+                    if body_snippet:
+                        typer.echo(f"SEC extract response body (trimmed): {body_snippet}")
+                    time.sleep(wait_s)
+                    continue
+                if resp.status_code == 200 and resp.text:
+                    return resp.text
+                req_id = (
+                    resp.headers.get("x-request-id")
+                    or resp.headers.get("x-amzn-requestid")
+                )
+                body_snippet = (resp.text or "").strip().replace("\n", " ")[:300]
+                typer.echo(
+                    f"SEC extract non-success status={resp.status_code} for item={item}; "
+                    f"request_id={req_id} url={resp.request.url}"
+                )
+                if body_snippet:
+                    typer.echo(f"SEC extract response body (trimmed): {body_snippet}")
+                # non-200 and non-429 for this item, try next item
+                break
     return None
 
 
@@ -290,7 +415,7 @@ def fetch_sec_filings(
         ("10-K", filings_k, TEN_K_ITEMS),
         ("10-Q", filings_q, TEN_Q_ITEMS),
     ]:
-        for filing in _sec_search(symbol, form, token):
+        for filing in _sec_search(symbol, form, token, start, end):
             filed_at = filing.get("filedAt")
             if not filed_at:
                 continue
@@ -368,73 +493,88 @@ def main(
         False,
         "--update",
         "-u",
-        help="If true, merge new data into an existing equity_data.pkl instead of overwriting.",
+        help="If true, merge new data into an existing equity_data_<ticker>.pkl instead of overwriting.",
     ),
     portfolio_file: Optional[str] = typer.Option(
-        "{prefix}portfolio-trades.csv",
+        os.path.join("data", "input_data","{prefix}portfolio-trades.csv"),
         "--portfolio-file",
         "--portfolio-path",
         "-p",
-        help="Optional portfolio-trades.csv path (alias: --portfolio-path). Default uses portfolio-trades.csv with {prefix} placeholder for optional filename prefix. If provided, --symbol is ignored and tickers will be read from the file.",
+        help="Optional portfolio-trades.csv path (alias: --portfolio-path). Default uses portfolio-trades.csv with {prefix} placeholder for optional filename prefix. Used when --symbol is not provided.",
     ),
 ):
+    def _process_one_symbol(cur_symbol: str) -> None:
+        safe_symbol = _safe_symbol(cur_symbol)
+        # Market data is a shared cache by ticker across portfolios.
+        output_path = os.path.join(output_dir, f"equity-data-{safe_symbol}.pkl")
+
+        fetch_start_dt = start_dt
+        fetch_end_dt = min(end_dt, date.today())
+        if update:
+            latest_dt = _latest_pickle_date(output_path)
+            if latest_dt is not None:
+                fetch_start_dt = latest_dt + timedelta(days=1)
+                if fetch_start_dt > fetch_end_dt:
+                    typer.echo(
+                        f"{cur_symbol} already up to date (latest stored: {latest_dt})"
+                    )
+                    return
+
+        fetch_start = fetch_start_dt.strftime("%Y-%m-%d")
+        fetch_end = fetch_end_dt.strftime("%Y-%m-%d")
+        typer.echo(f"Fetching price for {cur_symbol} {fetch_start} to {fetch_end}")
+        try:
+            prices = fetch_prices(cur_symbol, fetch_start, fetch_end)
+        except ValueError as exc:
+            typer.echo(
+                f"Skipping {cur_symbol}: {exc}",
+                err=True,
+            )
+            return
+        news = {}
+        filings = {"filing_k": {}, "filing_q": {}}
+        typer.echo(f"Fetching Alpaca news for {cur_symbol}")
+        news = fetch_alpaca_news(cur_symbol, fetch_start_dt, fetch_end_dt)
+        typer.echo(f"Fetching SEC filings for {cur_symbol}")
+        filings = fetch_sec_filings(cur_symbol, fetch_start_dt, fetch_end_dt)
+        env = build_env_data(cur_symbol, fetch_start_dt, fetch_end_dt, prices, news, filings)
+        os.makedirs(output_dir, exist_ok=True)
+        if update and os.path.exists(output_path):
+            typer.echo(f"Updating existing {output_path}")
+            with open(output_path, "rb") as f:
+                existing = pickle.load(f)
+            existing.update(env)
+            env = dict(sorted(existing.items()))
+        with open(output_path, "wb") as f:
+            pickle.dump(env, f)
+        typer.echo(f"Saved equity data to {output_path}")
+
     prefix = _normalise_prefix(prefix)
     start_dt = datetime.strptime(start_time, "%Y-%m-%d").date()
     end_dt = datetime.strptime(end_time, "%Y-%m-%d").date()
+
+    # Explicit --symbol takes precedence over portfolio-file mode.
+    if symbol:
+        _process_one_symbol(str(symbol).strip().upper())
+        return
+
     if portfolio_file and output_dir:
-        portfolio_path = os.path.join(output_dir, portfolio_file.format(prefix=prefix))
+        if portfolio_file.find("input_data") == -1:
+            portfolio_path = os.path.join(output_dir, portfolio_file.format(prefix=prefix))
+        else:
+            portfolio_path = portfolio_file.format(prefix=prefix)
         holdings = load_portfolio_symbols(portfolio_path)
+        if not holdings:
+            typer.echo(
+                f"No eligible symbols found in {portfolio_path}. "
+                "Expected BUY/SELL holdings or PAPER/TBD candidates."
+            )
+            return
         for holding in holdings:
             cur_symbol = holding.get("ticker")
             if not cur_symbol:
                 continue
-            safe_symbol = _safe_symbol(cur_symbol)
-            # Market data is a shared cache by ticker across portfolios.
-            output_path = os.path.join(output_dir, f"equity-data-{safe_symbol}.pkl")
-
-            fetch_start_dt = start_dt
-            fetch_end_dt = min(end_dt, date.today())
-            if update:
-                latest_dt = _latest_pickle_date(output_path)
-                if latest_dt is not None:
-                    fetch_start_dt = latest_dt + timedelta(days=1)
-                    if fetch_start_dt > fetch_end_dt:
-                        typer.echo(
-                            f"{cur_symbol} already up to date (latest stored: {latest_dt})"
-                        )
-                        continue
-
-            fetch_start = fetch_start_dt.strftime("%Y-%m-%d")
-            fetch_end = fetch_end_dt.strftime("%Y-%m-%d")
-            typer.echo(f"Fetching price for {cur_symbol} {fetch_start} to {fetch_end}")
-            try:
-                prices = fetch_prices(cur_symbol, fetch_start, fetch_end)
-            except ValueError as exc:
-                typer.echo(
-                    f"Skipping {cur_symbol}: {exc}",
-                    err=True,
-                )
-                continue
-            news = {}
-            filings = {"filing_k": {}, "filing_q": {}}
-            if holding.get("asset_class", "").lower() == "equity":
-                typer.echo(f"Fetching Alpaca news for {cur_symbol}")
-                news = fetch_alpaca_news(cur_symbol, fetch_start_dt, fetch_end_dt)
-                typer.echo(f"Fetching SEC filings for {cur_symbol}")
-                filings = fetch_sec_filings(cur_symbol, fetch_start_dt, fetch_end_dt)
-            env = build_env_data(
-                cur_symbol, fetch_start_dt, fetch_end_dt, prices, news, filings
-            )
-            os.makedirs(output_dir, exist_ok=True)
-            if update and os.path.exists(output_path):
-                typer.echo(f"Updating existing {output_path}")
-                with open(output_path, "rb") as f:
-                    existing = pickle.load(f)
-                existing.update(env)
-                env = dict(sorted(existing.items()))
-            with open(output_path, "wb") as f:
-                pickle.dump(env, f)
-            typer.echo(f"Saved equity data to {output_path}")
+            _process_one_symbol(str(cur_symbol).strip().upper())
         return
 
     if not symbol:

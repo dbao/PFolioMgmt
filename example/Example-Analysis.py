@@ -10,6 +10,7 @@
 # <codecell>
 
 import datetime
+import argparse
 import pathlib
 import sys
 
@@ -23,6 +24,17 @@ if str(ROOT) not in sys.path:
 # importing FinQuant's function to automatically build the portfolio
 from finquant.portfolio import build_portfolio_from_trades
 from example.example_data_utils import load_trade_ledger_example_data
+
+parser = argparse.ArgumentParser(
+    description="Run FinQuant analysis from local trade-ledger and market-data files."
+)
+parser.add_argument(
+    "--prefix",
+    default="",
+    help="Optional portfolio prefix, e.g. 'pf1' for pf1-portfolio-trades.csv",
+)
+args = parser.parse_args()
+PREFIX = str(args.prefix).strip()
 
 # <codecell>
 
@@ -49,7 +61,7 @@ plt.rcParams["figure.figsize"] = (10, 6)
 # <codecell>
 
 # Build a portfolio from the trade ledger and per-ticker pickle market data.
-trades_df, _, df_data = load_trade_ledger_example_data(root=ROOT)
+trades_df, _, df_data = load_trade_ledger_example_data(root=ROOT, prefix=PREFIX)
 pf = build_portfolio_from_trades(trades=trades_df, data=df_data)
 
 # <markdowncell>

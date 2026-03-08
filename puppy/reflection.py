@@ -1,6 +1,7 @@
 # sourcery skip: dont-import-test-modules
 from rich import print
 import os
+import json
 import logging
 import guardrails as gd
 from datetime import date
@@ -244,6 +245,32 @@ def _delete_placeholder_info(validated_output: Dict[str, Any]) -> Dict[str, Any]
     return validated_output
 
 
+def _render_prompt_for_log(
+    prompt_template: str, investment_info: str, response_model: Any
+) -> str:
+    """Render prompt placeholders for logging/debugging.
+
+    Guardrails fills placeholders internally at execution time. For log readability,
+    we substitute:
+    - ${investment_info}
+    - ${gr.complete_json_suffix_v2}
+    """
+    rendered = prompt_template.replace("${investment_info}", investment_info)
+
+    if hasattr(response_model, "model_json_schema"):
+        schema = response_model.model_json_schema()
+    else:
+        schema = response_model.schema()
+
+    suffix = (
+        "Return ONLY valid JSON. Do not include markdown, comments, or extra text.\n"
+        "Ensure the JSON matches this schema exactly:\n"
+        f"{json.dumps(schema, ensure_ascii=True)}"
+    )
+    rendered = rendered.replace("${gr.complete_json_suffix_v2}", suffix)
+    return rendered
+
+
 def _add_momentum_info(momentum: int, investment_info: str) -> str:
     if momentum == -1:
         investment_info += (
@@ -453,11 +480,14 @@ def trading_reflection(
             "data", "logs", f"{symbol}_prompt.log"
         )
         os.makedirs(os.path.dirname(prompt_log_path), exist_ok=True)
+        rendered_prompt = _render_prompt_for_log(
+            prompt_template=cur_prompt,
+            investment_info=investment_info,
+            response_model=response_model,
+        )
         with open(prompt_log_path, "a", encoding="utf-8") as pf:
             pf.write(f"=== {run_mode.name} {cur_date} ===\n")
-            pf.write(cur_prompt)
-            pf.write("\n--- investment_info ---\n")
-            pf.write(investment_info)
+            pf.write(rendered_prompt)
             pf.write("\n=== END PROMPT ===\n\n")
     guard_ctor = getattr(gd.Guard, "from_pydantic", None)
     using_new_guardrails = guard_ctor is None

@@ -10,11 +10,44 @@
 # <codecell>
 
 import datetime
+import argparse
+import pathlib
+import sys
 
 import pandas as pd
 
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
 # importing some custom functions/objects
 from finquant.portfolio import build_portfolio
+
+parser = argparse.ArgumentParser(
+    description="Build a FinQuant portfolio by downloading market data from the web."
+)
+parser.add_argument(
+    "--prefix",
+    default="",
+    help="Optional portfolio prefix (not used in this web-data-only example).",
+)
+parser.add_argument(
+    "--start-date",
+    default="2015-01-01",
+    help="Start date in YYYY-MM-DD format.",
+)
+parser.add_argument(
+    "--end-date",
+    default="2017-12-31",
+    help="End date in YYYY-MM-DD format.",
+)
+parser.add_argument(
+    "--data-api",
+    default="yfinance",
+    choices=["yfinance", "quandl"],
+    help="Data source backend.",
+)
+args = parser.parse_args()
 
 # <markdowncell>
 
@@ -76,8 +109,8 @@ pf_allocation = pd.DataFrame.from_dict(d, orient="index")
 names = pf_allocation["Name"].values.tolist()
 
 # dates can be set as datetime or string, as shown below:
-start_date = datetime.datetime(2015, 1, 1)
-end_date = "2017-12-31"
+start_date = datetime.datetime.strptime(args.start_date, "%Y-%m-%d")
+end_date = args.end_date
 
 # the market index used to compare the portfolio to (in this case S&P 500).
 # If the parameter is omitted, no market comparison will be done
@@ -91,7 +124,7 @@ pf = build_portfolio(
     pf_allocation=pf_allocation,
     start_date=start_date,
     end_date=end_date,
-    data_api="yfinance",
+    data_api=args.data_api,
     market_index=market_index,
 )
 
