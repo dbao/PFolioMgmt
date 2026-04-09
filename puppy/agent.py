@@ -3,6 +3,7 @@ import shutil
 import pickle
 import logging
 import textwrap
+import csv
 from datetime import date
 from .run_type import RunMode
 from .memorydb import BrainDB
@@ -12,6 +13,7 @@ from .chat import ChatOpenAICompatible
 from .environment import market_info_type
 from typing import Dict, Union, Any, List
 from .reflection import trading_reflection
+from .signal_model import SignalDecisionModel, baseline_policy_decision
 from transformers import AutoTokenizer
 
 
@@ -93,6 +95,8 @@ class LLMAgent(Agent):
         character_string: str,
         brain_db: BrainDB,
         chat_config: Dict[str, Any],
+        portfolio_id: str = "default",
+        target_horizon_days: int = 20,
         top_k: int = 1,
         look_back_window_size: int = 7,
         log_prompt: bool = False,
@@ -102,7 +106,9 @@ class LLMAgent(Agent):
         self.top_k = top_k
         self.agent_name = agent_name
         self.trading_symbol = trading_symbol
+        self.portfolio_id = portfolio_id
         self.character_string = character_string
+        self.target_horizon_days = target_horizon_days
         self.look_back_window_size = look_back_window_size
         self.log_prompt = log_prompt
         # logger
@@ -117,7 +123,7 @@ class LLMAgent(Agent):
             os.path.join(
                 "data",
                 "logs",
-                f"{self.trading_symbol}_run.log",
+                f"{self.trading_symbol}_h{self.target_horizon_days}_run.log",
             ),
             mode="a",
         )
@@ -147,7 +153,7 @@ class LLMAgent(Agent):
                 tokenization_model_name=chat_config["tokenization_model_name"]
             )
         prompt_log_path = os.path.join(
-            "data", "logs", f"{self.trading_symbol}_llm_request.log"
+            "data", "logs", f"{self.trading_symbol}_h{self.target_horizon_days}_llm_request.log"
         )
         self.chat_client = ChatOpenAICompatible(
             end_point=end_point,
@@ -157,8 +163,22 @@ class LLMAgent(Agent):
             other_parameters=chat_config,
         )
         self.guardrail_endpoint = self.chat_client.guardrail_endpoint()
+        signal_model_dir = os.path.join("data", "model", "signal")
+        self.signal_model = None
+        signal_model_path = os.path.join(
+            signal_model_dir,
+            f"h{self.target_horizon_days}",
+            "model.pkl",
+        )
+        if os.path.exists(signal_model_path):
+            try:
+                self.signal_model = SignalDecisionModel.load(signal_model_path)
+            except Exception:
+                self.logger.exception("Failed to load signal model from %s", signal_model_path)
         # records
         self.reflection_result_series_dict = {}
+        self.policy_result_series_dict = {}
+        self.future_record_series_dict = {}
         self.access_counter = {}
 
     @classmethod
@@ -166,8 +186,10 @@ class LLMAgent(Agent):
         return cls(
             agent_name=config["general"]["agent_name"],
             trading_symbol=config["general"]["trading_symbol"],
+            portfolio_id=config["general"].get("portfolio_id", "default"),
             character_string=config["general"]["character_string"],
             brain_db=BrainDB.from_config(config=config),
+            target_horizon_days=config["general"].get("target_horizon_days", 20),
             top_k=config["general"].get("top_k", 5),
             chat_config=config["chat"],
             look_back_window_size=config["general"]["look_back_window_size"],
@@ -366,8 +388,9 @@ class LLMAgent(Agent):
         cur_date: date,
         run_mode: RunMode,
         cur_record: Union[float, None] = None,
+        market_context: Union[Dict[str, Any], None] = None,
     ) -> Dict[str, Any]:
-        if (run_mode == RunMode.Train) and (not cur_record):
+        if (run_mode == RunMode.Train) and (cur_record is None):
             self.logger.info("No record\n")
             return {}
         # reflection
@@ -395,6 +418,7 @@ class LLMAgent(Agent):
                 run_mode=run_mode,
                 endpoint_func=self.guardrail_endpoint,
                 log_prompt=self.log_prompt,
+                target_horizon_days=self.target_horizon_days,
                 short_memory=cur_short_queried,
                 short_memory_id=cur_short_memory_id,
                 mid_memory=cur_mid_queried,
@@ -403,6 +427,7 @@ class LLMAgent(Agent):
                 long_memory_id=cur_long_memory_id,
                 reflection_memory=cur_reflection_queried,
                 reflection_memory_id=cur_reflection_memory_id,
+                market_context=market_context,
                 future_record=cur_record,  # type: ignore
                 logger=self.logger,
             )
@@ -432,6 +457,7 @@ class LLMAgent(Agent):
                 run_mode=run_mode,
                 endpoint_func=self.guardrail_endpoint,
                 log_prompt=self.log_prompt,
+                target_horizon_days=self.target_horizon_days,
                 short_memory=cur_short_queried,
                 short_memory_id=cur_short_memory_id,
                 mid_memory=cur_mid_queried,
@@ -440,6 +466,7 @@ class LLMAgent(Agent):
                 long_memory_id=cur_long_memory_id,
                 reflection_memory=cur_reflection_queried,
                 reflection_memory_id=cur_reflection_memory_id,
+                market_context=market_context,
                 momentum=cur_moment,
                 technical_indicators=cur_technical,
                 logger=self.logger,
@@ -460,16 +487,18 @@ class LLMAgent(Agent):
         cur_date: date,
         run_mode: RunMode,
         cur_record: Union[float, None] = None,
+        market_context: Union[Dict[str, Any], None] = None,
     ) -> None:
         if run_mode == RunMode.Train:
             reflection_result_cur_date = self.__reflection_on_record(
                 cur_date=cur_date,
                 cur_record=cur_record,
+                market_context=market_context,
                 run_mode=run_mode,
             )
         else:
             reflection_result_cur_date = self.__reflection_on_record(
-                cur_date=cur_date, run_mode=run_mode
+                cur_date=cur_date, run_mode=run_mode, market_context=market_context
             )
         self.reflection_result_series_dict[cur_date] = reflection_result_cur_date
         if run_mode == RunMode.Train:
@@ -477,14 +506,18 @@ class LLMAgent(Agent):
                 f"{self.trading_symbol}-Day {cur_date}\nreflection summary: {reflection_result_cur_date.get('summary_reason')}\n\n"
             )
         elif run_mode == RunMode.Test:
+            policy_result_cur_date = self._compute_policy_result(
+                reflection_result=reflection_result_cur_date
+            )
+            self.policy_result_series_dict[cur_date] = policy_result_cur_date
             if len(reflection_result_cur_date) != 0:
                 self.logger.info(
-                    f"!!trading decision: {reflection_result_cur_date['investment_decision']} !! {self.trading_symbol}-Day {cur_date}\ninvestment reason: {reflection_result_cur_date.get('summary_reason')}\n\n"
+                    f"!!trading decision: {policy_result_cur_date.get('investment_decision')} !! {self.trading_symbol}-Day {cur_date}\ninvestment reason: {reflection_result_cur_date.get('summary_reason')}\n\n"
                 )
                 decision_log_path = os.path.join(
                     "data",
                     "logs",
-                    f"{self.trading_symbol}_decision.log",
+                    f"{self.trading_symbol}_h{self.target_horizon_days}_decision.log",
                 )
                 os.makedirs(os.path.dirname(decision_log_path), exist_ok=True)
                 with open(decision_log_path, "a", encoding="utf-8") as df:
@@ -499,7 +532,9 @@ class LLMAgent(Agent):
                     df.write(
                         f"Date: {cur_date}\n"
                         f"Ticker: {self.trading_symbol}\n"
-                        f"Decision: {reflection_result_cur_date['investment_decision']}\n"
+                        f"Decision: {policy_result_cur_date.get('investment_decision')}\n"
+                        f"Signal Score: {reflection_result_cur_date.get('signal_score')}\n"
+                        f"Predicted Excess Return: {policy_result_cur_date.get('predicted_excess_return')}\n"
                         "Summary:\n"
                         f"{wrapped_reason}\n"
                         + "-" * 100
@@ -507,6 +542,28 @@ class LLMAgent(Agent):
                     )
             else:
                 self.logger.info("no decision")
+
+    def _compute_policy_result(self, reflection_result: Dict[str, Any]) -> Dict[str, Any]:
+        if not reflection_result:
+            baseline = baseline_policy_decision({})
+            return {
+                "investment_decision": baseline["investment_decision"],
+                "predicted_excess_return": None,
+                "policy_source": "baseline",
+            }
+        if self.signal_model:
+            model_result = self.signal_model.predict_action(reflection_result)
+            return {
+                "investment_decision": model_result["investment_decision"],
+                "predicted_excess_return": model_result["predicted_excess_return"],
+                "policy_source": "trained_model",
+            }
+        baseline = baseline_policy_decision(reflection_result)
+        return {
+            "investment_decision": baseline["investment_decision"],
+            "predicted_excess_return": None,
+            "policy_source": "baseline",
+        }
 
     def _construct_train_actions(self, cur_record: float) -> Dict[str, int]:
         cur_direction = 1 if cur_record > 0 else -1
@@ -577,18 +634,13 @@ class LLMAgent(Agent):
                 feedback=feedback["feedback"],
             )
 
-    @staticmethod
-    def __process_test_action(test_reflection_result: Dict[str, Any]) -> Dict[str, int]:
-        if (
-            test_reflection_result
-            and test_reflection_result["investment_decision"] == "buy"
-        ):
+    def __process_test_action(self, test_reflection_result: Dict[str, Any]) -> Dict[str, int]:
+        decision = str(test_reflection_result.get("investment_decision", "hold")).lower()
+        if self.target_horizon_days == 1:
+            return {"direction": -1 if decision == "sell" else 0}
+        if test_reflection_result and decision == "buy":
             return {"direction": 1}
-        elif (
-            len(test_reflection_result) != 0
-            and test_reflection_result["investment_decision"] == "hold"
-            or not test_reflection_result
-        ):
+        elif (len(test_reflection_result) != 0 and decision == "hold") or not test_reflection_result:
             return {"direction": 0}
         else:
             return {"direction": -1}
@@ -627,7 +679,10 @@ class LLMAgent(Agent):
         cur_filing_k = market_info[2]
         cur_filing_q = market_info[3]
         cur_news = market_info[4]
-        cur_record = market_info[5] if run_mode == RunMode.Train else None
+        cur_market_context = market_info[5]
+        cur_record = market_info[6] if run_mode == RunMode.Train else None
+        if run_mode == RunMode.Train and cur_record is not None:
+            self.future_record_series_dict[cur_date] = cur_record
         # 1. handling filings
         self._handling_filings(
             cur_date=cur_date, filing_q=cur_filing_q, filing_k=cur_filing_k  # type: ignore
@@ -643,6 +698,7 @@ class LLMAgent(Agent):
             cur_date=cur_date,
             run_mode=run_mode,
             cur_record=cur_record,
+            market_context=cur_market_context,
         )
         # 5. construct actions
         if run_mode == RunMode.Train:
@@ -651,7 +707,7 @@ class LLMAgent(Agent):
             )
         elif run_mode == RunMode.Test:
             cur_action = self.__process_test_action(
-                test_reflection_result=self.reflection_result_series_dict[cur_date]
+                test_reflection_result=self.policy_result_series_dict.get(cur_date, {})
             )
         # 6. portfolio step
         self._portfolio_step(cur_action=cur_action, cur_price=cur_price)  # type: ignore
@@ -677,12 +733,95 @@ class LLMAgent(Agent):
             "trading_symbol": self.trading_symbol,
             "portfolio": self.portfolio,
             "chat_config": self.chat_config_save,
+            "portfolio_id": self.portfolio_id,
+            "target_horizon_days": self.target_horizon_days,
+            "future_record_series_dict": self.future_record_series_dict,
             "reflection_result_series_dict": self.reflection_result_series_dict,  #
+            "policy_result_series_dict": self.policy_result_series_dict,
             "access_counter": self.access_counter,
         }
         with open(os.path.join(path, "state_dict.pkl"), "wb") as f:
             pickle.dump(state_dict, f)
+        self._export_signal_history(path)
+        self._export_decision_history(path)
         self.brain.save_checkpoint(path=os.path.join(path, "brain"), force=force)
+
+    def reset_runtime_state(self) -> None:
+        self.counter = 1
+        self.portfolio = Portfolio(
+            symbol=self.trading_symbol, lookback_window_size=self.look_back_window_size
+        )
+        self.reflection_result_series_dict = {}
+        self.policy_result_series_dict = {}
+        self.future_record_series_dict = {}
+        self.access_counter = {}
+
+    def _export_signal_history(self, path: str) -> None:
+        csv_path = os.path.join(path, "signal_history.csv")
+        fieldnames = [
+            "date",
+            "symbol",
+            "portfolio_id",
+            "target_horizon_days",
+            "bullishness",
+            "confidence",
+            "risk",
+            "signal_score",
+            "summary_reason",
+            "realized_forward_return",
+        ]
+        with open(csv_path, "w", encoding="utf-8", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=fieldnames)
+            writer.writeheader()
+            for cur_date in sorted(self.reflection_result_series_dict.keys()):
+                row = self.reflection_result_series_dict.get(cur_date, {}) or {}
+                writer.writerow(
+                    {
+                        "date": cur_date.isoformat(),
+                        "symbol": self.trading_symbol,
+                        "portfolio_id": self.portfolio_id,
+                        "target_horizon_days": self.target_horizon_days,
+                        "bullishness": row.get("bullishness"),
+                        "confidence": row.get("confidence"),
+                        "risk": row.get("risk"),
+                        "signal_score": row.get("signal_score"),
+                        "summary_reason": row.get("summary_reason"),
+                        "realized_forward_return": self.future_record_series_dict.get(cur_date),
+                    }
+                )
+
+    def _export_decision_history(self, path: str) -> None:
+        csv_path = os.path.join(path, "decision_history.csv")
+        fieldnames = [
+            "date",
+            "symbol",
+            "portfolio_id",
+            "target_horizon_days",
+            "investment_decision",
+            "predicted_excess_return",
+            "policy_source",
+            "signal_score",
+            "summary_reason",
+        ]
+        with open(csv_path, "w", encoding="utf-8", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=fieldnames)
+            writer.writeheader()
+            for cur_date in sorted(self.policy_result_series_dict.keys()):
+                policy_row = self.policy_result_series_dict.get(cur_date, {}) or {}
+                signal_row = self.reflection_result_series_dict.get(cur_date, {}) or {}
+                writer.writerow(
+                    {
+                        "date": cur_date.isoformat(),
+                        "symbol": self.trading_symbol,
+                        "portfolio_id": self.portfolio_id,
+                        "target_horizon_days": self.target_horizon_days,
+                        "investment_decision": policy_row.get("investment_decision"),
+                        "predicted_excess_return": policy_row.get("predicted_excess_return"),
+                        "policy_source": policy_row.get("policy_source"),
+                        "signal_score": signal_row.get("signal_score"),
+                        "summary_reason": signal_row.get("summary_reason"),
+                    }
+                )
 
     @classmethod
     def load_checkpoint(cls, path: str) -> "LLMAgent":
@@ -694,8 +833,10 @@ class LLMAgent(Agent):
         class_obj = cls(
             agent_name=state_dict["agent_name"],
             trading_symbol=state_dict["trading_symbol"],
+            portfolio_id=state_dict.get("portfolio_id", "default"),
             character_string=state_dict["character_string"],
             brain_db=brain,
+            target_horizon_days=state_dict.get("target_horizon_days", 20),
             top_k=state_dict["top_k"],
             chat_config=state_dict["chat_config"],
         )
@@ -703,6 +844,10 @@ class LLMAgent(Agent):
         class_obj.reflection_result_series_dict = state_dict[
             "reflection_result_series_dict"
         ]
+        class_obj.policy_result_series_dict = state_dict.get("policy_result_series_dict", {})
+        class_obj.future_record_series_dict = state_dict.get(
+            "future_record_series_dict", {}
+        )
         class_obj.access_counter = state_dict["access_counter"]
         class_obj.counter = state_dict["counter"]
         return class_obj

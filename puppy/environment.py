@@ -13,10 +13,11 @@ market_info_type = Tuple[
     Union[str, None],  # cur filing_k
     Union[str, None],  # cur filing_q
     List[str],  # cur news
+    Dict[str, Any],  # cur market context
     float,  # cur record
     bool,  # termination flag
 ]
-terminated_market_info_type = Tuple[None, None, None, None, None, None, bool]
+terminated_market_info_type = Tuple[None, None, None, None, None, None, None, bool]
 
 
 # env data structure validation
@@ -34,6 +35,7 @@ class MarketEnvironment:
         start_date: date,
         end_date: date,
         symbol: str,
+        target_horizon_days: int = 1,
     ) -> None:
         # validate structure
         first_date = list(env_data_pkl.keys())[0]
@@ -68,7 +70,8 @@ class MarketEnvironment:
 
         self.date_series = [i for i in self.date_series if (i >= start_date) and (i <= end_date)]
         self.date_series_keep = self.date_series.copy()
-        self.simulation_length = len(self.date_series) - 1
+        self.target_horizon_days = max(1, int(target_horizon_days))
+        self.simulation_length = max(0, len(self.date_series) - self.target_horizon_days)
         self.start_date = start_date
         self.end_date = end_date
         self.cur_date = None
@@ -82,20 +85,22 @@ class MarketEnvironment:
             if (i >= self.start_date) and (i <= self.end_date)
         ]
         self.date_series = sorted(self.date_series)
+        self.simulation_length = max(0, len(self.date_series) - self.target_horizon_days)
         self.cur_date = None
 
     def step(self) -> Union[market_info_type, terminated_market_info_type]:
         try:
             self.cur_date = self.date_series.pop(0)  # type: ignore
-            future_date = self.date_series[0]  # type: ignore
+            future_date = self.date_series[self.target_horizon_days - 1]  # type: ignore
         except IndexError:
-            return None, None, None, None, None, None, True
+            return None, None, None, None, None, None, None, True
 
         cur_date = self.cur_date
         cur_price = self.env_data[self.cur_date]["price"]
         future_price = self.env_data[future_date]["price"]
         cur_filing_k = self.env_data[self.cur_date]["filing_k"]
         cur_filing_q = self.env_data[self.cur_date]["filing_q"]
+        cur_market_context = self.env_data[self.cur_date].get("market_context", {})
         if self.env_data[self.cur_date]["news"] != {}:
             cur_news = self.env_data[self.cur_date]["news"]
         else:
@@ -109,7 +114,9 @@ class MarketEnvironment:
                     f"Missing future price for {symbol} on {future_date}. "
                     "Ensure env_data contains consecutive dates with prices."
                 )
-            cur_record[symbol] = future_price[symbol] - cur_price[symbol]  # type: ignore
+            cur_record[symbol] = (
+                (future_price[symbol] - cur_price[symbol]) / cur_price[symbol]
+            )  # type: ignore
 
         # handle none filing case
         if len(cur_filing_k) == 0:
@@ -127,6 +134,7 @@ class MarketEnvironment:
             cur_filing_k,
             cur_filing_q,
             cur_news[self.symbol],
+            cur_market_context,
             cur_record[self.symbol],
             False,
         )
@@ -149,5 +157,5 @@ class MarketEnvironment:
         with open(os.path.join(path, "env.pkl"), "rb") as f:
             env = pickle.load(f)
         # update
-        env.simulation_length = len(env.date_series)
+        env.simulation_length = max(0, len(env.date_series) - env.target_horizon_days)
         return env

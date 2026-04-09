@@ -1,12 +1,26 @@
- Given the information, can you make an investment decision? Just summarize the reason of the decision.
-    please consider only the available short-term information, the mid-term information, the long-term information, the reflection-term information.
-    please consider the momentum of the historical stock price.
-    When cumulative return is positive or zero, you are a risk-seeking investor.
-    please consider how much share of the stock the investor holds now.   
-    You should provide exactly one of the following investment decisions: buy or sell.
-    When it is really hard to make a 'buy'-or-'sell' decision, you could go with 'hold' option.
-    You also need to provide the id of the information to support your decision.
+Given the following information, produce an investment signal for the next ${target_horizon_days} trading days and summarize the reason.
 
-    ${investment_info}
+Please follow these rules:
+- Use the available short-term information, middle-term information, long-term information, and reflection-term information.
+- Consider the momentum of the historical stock price.
+- Consider the provided market data, computed indicators, and fundamental information contained in the investment information.
+- Focus on ${horizon_task_phrase}.
+- Provide a concise and evidence-based summary_reason.
+- Provide the ids of the most relevant information pieces.
+- Maintain the existing memory ranking logic.
 
-    ${gr.complete_json_suffix_v2} }
+The investment horizon is ${target_horizon_days} trading days.
+
+${horizon_guidance_block}
+
+Conflict resolution rule:
+${conflict_resolution_rule}
+
+Definitions:
+- bullishness: a score in [-1, 1]
+- confidence: a score in [0, 1]
+- risk: a score in [0, 1]
+
+${investment_info}
+
+${gr.complete_json_suffix_v2}

@@ -8,8 +8,12 @@ from typing import List, Optional, Set, Tuple
 
 import pandas as pd
 import typer
+from typer.models import OptionInfo
 
-from llm_trading import sim_func
+try:
+    from llm_trading import sim_func
+except ImportError:
+    from run_one_stock import sim_func
 
 app = typer.Typer(name="run_portfolio")
 
@@ -89,8 +93,11 @@ def _state_dict_date_bounds(state_dict_path: Path) -> Optional[Tuple[date, date]
     for k, v in rr.items():
         if not isinstance(v, dict):
             continue
-        dec = str(v.get("investment_decision", "")).strip().lower()
-        if dec not in {"buy", "sell", "hold"}:
+        if not (
+            "summary_reason" in v
+            or "bullishness" in v
+            or str(v.get("investment_decision", "")).strip().lower() in {"buy", "sell", "hold"}
+        ):
             continue
         if isinstance(k, pd.Timestamp):
             d = k.date()
@@ -109,8 +116,8 @@ def _state_dict_date_bounds(state_dict_path: Path) -> Optional[Tuple[date, date]
     return (min(ds), max(ds))
 
 
-def _decision_log_date_bounds(ticker: str) -> Optional[Tuple[date, date]]:
-    log_path = ROOT / "data" / "logs" / f"{str(ticker).strip().upper()}_decision.log"
+def _decision_log_date_bounds(ticker: str, horizon: int) -> Optional[Tuple[date, date]]:
+    log_path = ROOT / "data" / "logs" / f"{str(ticker).strip().upper()}_h{horizon}_decision.log"
     if not log_path.exists():
         return None
     try:
@@ -128,8 +135,8 @@ def _decision_log_date_bounds(ticker: str) -> Optional[Tuple[date, date]]:
     return (min(ds), max(ds))
 
 
-def _run_log_date_bounds(ticker: str) -> Optional[Tuple[date, date]]:
-    log_path = ROOT / "data" / "logs" / f"{str(ticker).strip().upper()}_run.log"
+def _run_log_date_bounds(ticker: str, horizon: int) -> Optional[Tuple[date, date]]:
+    log_path = ROOT / "data" / "logs" / f"{str(ticker).strip().upper()}_h{horizon}_run.log"
     if not log_path.exists():
         return None
     try:
@@ -204,8 +211,9 @@ def _merged_bounds(cands: List[Optional[Tuple[date, date]]]) -> Optional[Tuple[d
     return (min(v[0] for v in vals), max(v[1] for v in vals))
 
 
-def _existing_result_bounds(prefix: str, ticker: str, run_mode: str) -> Optional[Tuple[date, date]]:
-    slug = f"{prefix}-{ticker.lower()}" if prefix else ticker.lower()
+def _existing_result_bounds(prefix: str, ticker: str, run_mode: str, horizon: int) -> Optional[Tuple[date, date]]:
+    base_slug = f"{prefix}-{ticker.lower()}" if prefix else ticker.lower()
+    slug = f"{base_slug}-h{horizon}"
     base = ROOT / "data" / "model" / run_mode
     result_sd = base / slug / "agent_1" / "state_dict.pkl"
     ckpt_sd = base / "checkpoint" / slug / "agent_1" / "state_dict.pkl"
@@ -213,8 +221,8 @@ def _existing_result_bounds(prefix: str, ticker: str, run_mode: str) -> Optional
         [
             _state_dict_date_bounds(result_sd),
             _state_dict_date_bounds(ckpt_sd),
-            _decision_log_date_bounds(ticker),
-            _run_log_date_bounds(ticker),
+            _decision_log_date_bounds(ticker, horizon),
+            _run_log_date_bounds(ticker, horizon),
         ]
     )
 
@@ -223,6 +231,12 @@ def _covers_range(bounds: Optional[Tuple[date, date]], start: date, end: date) -
     if bounds is None:
         return False
     return bounds[0] <= start and bounds[1] >= end
+
+
+def _resolve_option_value(value):
+    if isinstance(value, OptionInfo):
+        return value.default
+    return value
 
 @app.command()
 def main(
@@ -266,7 +280,29 @@ def main(
         "--log-prompt",
         help="Whether to log prompts to a file for later analysis (default: False)",
     ),
+    fresh_start: bool = typer.Option(
+        False,
+        "--fresh-start",
+        help="Force fresh runs instead of reusing existing state or skipping covered ranges.",
+    ),
+    horizons: str = typer.Option(
+        "1,5,20",
+        "--horizons",
+        help="Comma-separated trading-day horizons to run for each portfolio ticker.",
+    ),
 ):
+
+    raw_horizons = horizons
+    prefix = _resolve_option_value(prefix)
+    portfolio_path = _resolve_option_value(portfolio_path)
+    start_time = _resolve_option_value(start_time)
+    end_time = _resolve_option_value(end_time)
+    config_path = _resolve_option_value(config_path)
+    run_mode = _resolve_option_value(run_mode)
+    llm_profile = _resolve_option_value(llm_profile)
+    log_prompt = bool(_resolve_option_value(log_prompt))
+    fresh_start = bool(_resolve_option_value(fresh_start))
+    horizons = "20" if isinstance(raw_horizons, OptionInfo) else _resolve_option_value(horizons)
 
     prefix_value = (prefix or "").strip()
     file_prefix = f"{prefix_value}-" if prefix_value else ""
@@ -283,26 +319,53 @@ def main(
     end_d = pd.Timestamp(end_time).date()
     if start_d > end_d:
         raise typer.BadParameter("start_time must be <= end_time")
-
-    for ticker in tickers:
-        eff_start_d, eff_end_d = _effective_request_bounds(ticker=ticker, start=start_d, end=end_d)
-        bounds = _existing_result_bounds(prefix=prefix_value, ticker=ticker, run_mode=run_mode_norm)
-        if _covers_range(bounds, eff_start_d, eff_end_d):
-            typer.echo(
-                f"[SKIP] {ticker}: existing {run_mode_norm} results already cover "
-                f"{eff_start_d}..{eff_end_d} (found {bounds[0]}..{bounds[1]})."
-            )
+    horizon_values = []
+    for part in str(horizons).split(","):
+        part = part.strip()
+        if not part:
             continue
-        sim_func(
-            prefix=prefix_value,
-            ticker=ticker,
-            start_time=start_time,
-            end_time=end_time,
-            config_path=config_path,
-            run_mode=run_mode_norm,
-            llm_profile=llm_profile,
-            log_prompt=log_prompt,
-        )
+        value = int(part)
+        if value not in {1, 5, 20}:
+            raise typer.BadParameter("--horizons must only contain 1, 5, 20")
+        horizon_values.append(value)
+    horizon_values = sorted(set(horizon_values))
+    if not horizon_values:
+        raise typer.BadParameter("--horizons must specify at least one value")
+
+    for horizon in horizon_values:
+        for ticker in tickers:
+            eff_start_d, eff_end_d = _effective_request_bounds(ticker=ticker, start=start_d, end=end_d)
+            try:
+                bounds = _existing_result_bounds(
+                    prefix=prefix_value,
+                    ticker=ticker,
+                    run_mode=run_mode_norm,
+                    horizon=horizon,
+                )
+            except TypeError:
+                bounds = _existing_result_bounds(
+                    prefix=prefix_value,
+                    ticker=ticker,
+                    run_mode=run_mode_norm,
+                )
+            if (not fresh_start) and _covers_range(bounds, eff_start_d, eff_end_d):
+                typer.echo(
+                    f"[SKIP] {ticker} h{horizon}: existing {run_mode_norm} results already cover "
+                    f"{eff_start_d}..{eff_end_d} (found {bounds[0]}..{bounds[1]})."
+                )
+                continue
+            sim_func(
+                prefix=prefix_value,
+                ticker=ticker,
+                start_time=start_time,
+                end_time=end_time,
+                config_path=config_path,
+                run_mode=run_mode_norm,
+                llm_profile=llm_profile,
+                log_prompt=log_prompt,
+                target_horizon_days=horizon,
+                fresh_start=fresh_start,
+            )
 
 if __name__ == "__main__":
     app()

@@ -1,7 +1,28 @@
-Given the following information, can you explain to me why the financial market fluctuation from current day to the next day behaves like this? Just summarize the reason of the decision.
-    Your should provide a summary information and the id of the information to support your summary.
+Given the following information, explain why the stock is likely to behave the way it does over the next ${target_horizon_days} trading days.
 
-    ${investment_info}
+Your goal is to summarize the main drivers behind the expected stock direction for this horizon.
 
-    ${gr.complete_json_suffix_v2}
-    Your output should strictly conforms the following json format without any additional contents: {"summary_reason": string, "short_memory_index": number, "middle_memory_index": number, "long_memory_index": number, "reflection_memory_index": number}
+Please follow these rules:
+- Use the available short-term information, middle-term information, long-term information, and reflection-term information.
+- Consider the momentum of the historical stock price.
+- Consider the provided market data, computed indicators, and fundamental information contained in the investment information.
+- Focus on ${horizon_task_phrase}.
+- Provide a concise and evidence-based summary_reason.
+- Provide the ids of the most relevant information pieces.
+- Maintain the existing memory ranking logic.
+
+The investment horizon is ${target_horizon_days} trading days.
+
+${horizon_guidance_block}
+
+Conflict resolution rule:
+${conflict_resolution_rule}
+
+Definitions:
+- bullishness: a score in [-1, 1]
+- confidence: a score in [0, 1]
+- risk: a score in [0, 1]
+
+${investment_info}
+
+${gr.complete_json_suffix_v2}

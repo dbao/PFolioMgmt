@@ -13,9 +13,16 @@ Outputs a pickle at --output with the structure expected by puppy.environment.Ma
         "high": {ticker: float},
         "low": {ticker: float},
         "close": {ticker: float},
+        "volume": {ticker: float},
+        "price": {ticker: float},
         "filing_k": {ticker: str} | {},
         "filing_q": {ticker: str} | {},
         "news": {ticker: List[str]},
+        "market_context": {
+            "benchmark": {...} | {},
+            "vix": {...} | {},
+        },
+        "yahoo_meta": {...},
     },
     ...
 }
@@ -38,6 +45,7 @@ import pathlib
 from datetime import datetime, date, timedelta
 from dotenv import load_dotenv
 from typing import Dict, List, Optional, Any
+from zoneinfo import ZoneInfo
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 DATA_DIR = ROOT / "data"
@@ -59,6 +67,8 @@ SEC_EXTRACT_ENDPOINT = (
 TEN_K_ITEMS = ["7"]
 TEN_Q_ITEMS = ["part1item2"]
 SEC_SEARCH_SIZE = "20"
+DEFAULT_BENCHMARK_SYMBOL = "SPY"
+DEFAULT_VIX_SYMBOL = "^VIX"
 
 app = typer.Typer()
 
@@ -120,6 +130,56 @@ def fetch_prices(symbol: str, start: str, end: str) -> Dict[date, Dict[str, floa
         }
     return ohlcv_map
 
+
+def fetch_yahoo_snapshot(symbol: str) -> Dict[str, Any]:
+    """Fetch a compact Yahoo metadata snapshot for prompt building."""
+    ticker = yf.Ticker(symbol)
+    try:
+        info = ticker.info or {}
+    except Exception:
+        info = {}
+
+    keep_fields = [
+        "shortName",
+        "longName",
+        "sector",
+        "industry",
+        "marketCap",
+        "beta",
+        "forwardPE",
+        "trailingPE",
+    ]
+    snapshot: Dict[str, Any] = {}
+    for key in keep_fields:
+        value = info.get(key)
+        if pd.isna(value):
+            value = None
+        snapshot[key] = value
+    return snapshot
+
+
+def fetch_market_context(
+    benchmark_symbol: str,
+    vix_symbol: str,
+    start: str,
+    end: str,
+) -> Dict[str, Dict[date, Dict[str, float]]]:
+    """Fetch benchmark and VIX OHLCV context from Yahoo Finance."""
+    context: Dict[str, Dict[date, Dict[str, float]]] = {"benchmark": {}, "vix": {}}
+    try:
+        context["benchmark"] = fetch_prices(benchmark_symbol, start, end)
+    except Exception as exc:
+        typer.echo(
+            f"Benchmark fetch failed for {benchmark_symbol}: {exc}. Continuing without benchmark context."
+        )
+    try:
+        context["vix"] = fetch_prices(vix_symbol, start, end)
+    except Exception as exc:
+        typer.echo(
+            f"VIX fetch failed for {vix_symbol}: {exc}. Continuing without VIX context."
+        )
+    return context
+
 def _safe_symbol(symbol: str) -> str:
     return "".join([c.lower() if c.isalnum() else "_" for c in symbol]).strip("_")
 
@@ -149,6 +209,25 @@ def _latest_pickle_date(pkl_path: str) -> Optional[date]:
     if not valid_dates:
         return None
     return max(valid_dates)
+
+
+def _previous_business_day(d: date) -> date:
+    prev = d
+    while True:
+        prev = prev.fromordinal(prev.toordinal() - 1)
+        if prev.weekday() < 5:
+            return prev
+
+
+def _latest_expected_market_close_date(now_et: Optional[datetime] = None) -> date:
+    if now_et is None:
+        now_et = datetime.now(ZoneInfo("America/New_York"))
+    today_et = now_et.date()
+    if today_et.weekday() >= 5:
+        return _previous_business_day(today_et)
+    if now_et.hour > 16 or (now_et.hour == 16 and now_et.minute >= 0):
+        return today_et
+    return _previous_business_day(today_et)
 
 
 def load_portfolio_symbols(portfolio_path: str) -> List[Dict[str, Any]]:
@@ -438,12 +517,18 @@ def build_env_data(
     prices: Dict[date, Dict[str, float]],
     news: Dict[date, List[str]],
     filings: Dict[str, Dict[date, Dict[str, str]]],
+    market_context: Dict[str, Dict[date, Dict[str, float]]],
+    yahoo_meta: Dict[str, Any],
+    benchmark_symbol: str,
+    vix_symbol: str,
 ) -> Dict[date, Dict]:
     # restrict to trading days available in prices and within date window
     trading_days = sorted([d for d in prices if (d >= start and d <= end)])
     env: Dict[date, Dict] = {}
     for d in trading_days:
         price_row = prices[d]
+        benchmark_row = market_context.get("benchmark", {}).get(d, {})
+        vix_row = market_context.get("vix", {}).get(d, {})
         env[d] = {
             "open": {symbol: price_row["open"]},
             "high": {symbol: price_row["high"]},
@@ -455,6 +540,33 @@ def build_env_data(
             "filing_k": filings["filing_k"].get(d, {}),
             "filing_q": filings["filing_q"].get(d, {}),
             "news": {symbol: news.get(d, [])},
+            "market_context": {
+                "benchmark": (
+                    {
+                        "symbol": benchmark_symbol,
+                        "open": benchmark_row["open"],
+                        "high": benchmark_row["high"],
+                        "low": benchmark_row["low"],
+                        "close": benchmark_row["close"],
+                        "volume": benchmark_row["volume"],
+                    }
+                    if benchmark_row
+                    else {}
+                ),
+                "vix": (
+                    {
+                        "symbol": vix_symbol,
+                        "open": vix_row["open"],
+                        "high": vix_row["high"],
+                        "low": vix_row["low"],
+                        "close": vix_row["close"],
+                        "volume": vix_row["volume"],
+                    }
+                    if vix_row
+                    else {}
+                ),
+            },
+            "yahoo_meta": yahoo_meta,
         }
     return env
 
@@ -464,19 +576,19 @@ def main(
     symbol: Optional[str] = typer.Option(
         None, "--symbol", "-s", help="Ticker symbol, e.g., TSLA"
     ),
-    start_time: str = typer.Option(
-        ...,
+    start_time: Optional[str] = typer.Option(
+        None,
         "--start-time",
         "--start-date",
         "-st",
-        help="YYYY-MM-DD start date",
+        help="YYYY-MM-DD start date. Required unless --update is used.",
     ),
-    end_time: str = typer.Option(
-        ...,
+    end_time: Optional[str] = typer.Option(
+        None,
         "--end-time",
         "--end-date",
         "-et",
-        help="YYYY-MM-DD end date",
+        help="YYYY-MM-DD end date. Defaults to latest expected market close date when --update is used.",
     ),
     prefix: str = typer.Option(
         "",
@@ -488,6 +600,16 @@ def main(
         "--output",
         "-o",
         help="Path to write equity-data-{ticker}.pkl",
+    ),
+    benchmark_symbol: str = typer.Option(
+        DEFAULT_BENCHMARK_SYMBOL,
+        "--benchmark-symbol",
+        help="Broad-market benchmark ticker from Yahoo Finance, e.g. SPY or ^GSPC.",
+    ),
+    vix_symbol: str = typer.Option(
+        DEFAULT_VIX_SYMBOL,
+        "--vix-symbol",
+        help="Volatility index ticker from Yahoo Finance, default ^VIX.",
     ),
     update: bool = typer.Option(
         False,
@@ -519,6 +641,11 @@ def main(
                         f"{cur_symbol} already up to date (latest stored: {latest_dt})"
                     )
                     return
+            elif start_dt == date.min:
+                raise typer.BadParameter(
+                    f"--start-time is required for {cur_symbol} because --update was set "
+                    "but no existing equity-data pickle was found."
+                )
 
         fetch_start = fetch_start_dt.strftime("%Y-%m-%d")
         fetch_end = fetch_end_dt.strftime("%Y-%m-%d")
@@ -533,11 +660,30 @@ def main(
             return
         news = {}
         filings = {"filing_k": {}, "filing_q": {}}
+        yahoo_meta = fetch_yahoo_snapshot(cur_symbol)
+        typer.echo(f"Fetching market context for {cur_symbol}")
+        market_context = fetch_market_context(
+            benchmark_symbol=benchmark_symbol,
+            vix_symbol=vix_symbol,
+            start=fetch_start,
+            end=fetch_end,
+        )
         typer.echo(f"Fetching Alpaca news for {cur_symbol}")
         news = fetch_alpaca_news(cur_symbol, fetch_start_dt, fetch_end_dt)
         typer.echo(f"Fetching SEC filings for {cur_symbol}")
         filings = fetch_sec_filings(cur_symbol, fetch_start_dt, fetch_end_dt)
-        env = build_env_data(cur_symbol, fetch_start_dt, fetch_end_dt, prices, news, filings)
+        env = build_env_data(
+            cur_symbol,
+            fetch_start_dt,
+            fetch_end_dt,
+            prices,
+            news,
+            filings,
+            market_context,
+            yahoo_meta,
+            benchmark_symbol=benchmark_symbol,
+            vix_symbol=vix_symbol,
+        )
         os.makedirs(output_dir, exist_ok=True)
         if update and os.path.exists(output_path):
             typer.echo(f"Updating existing {output_path}")
@@ -550,8 +696,28 @@ def main(
         typer.echo(f"Saved equity data to {output_path}")
 
     prefix = _normalise_prefix(prefix)
-    start_dt = datetime.strptime(start_time, "%Y-%m-%d").date()
-    end_dt = datetime.strptime(end_time, "%Y-%m-%d").date()
+    if update:
+        end_dt = (
+            datetime.strptime(end_time, "%Y-%m-%d").date()
+            if end_time
+            else _latest_expected_market_close_date()
+        )
+        start_dt = (
+            datetime.strptime(start_time, "%Y-%m-%d").date()
+            if start_time
+            else date.min
+        )
+    else:
+        if not start_time:
+            raise typer.BadParameter(
+                "--start-time is required unless --update is provided."
+            )
+        if not end_time:
+            raise typer.BadParameter(
+                "--end-time is required unless --update is provided."
+            )
+        start_dt = datetime.strptime(start_time, "%Y-%m-%d").date()
+        end_dt = datetime.strptime(end_time, "%Y-%m-%d").date()
 
     # Explicit --symbol takes precedence over portfolio-file mode.
     if symbol:

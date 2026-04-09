@@ -14,6 +14,7 @@ Outputs:
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
 from pathlib import Path
 from typing import Dict, List, Tuple
@@ -37,9 +38,10 @@ def _with_prefix_name(prefix: str, base_name: str) -> str:
     return f"{prefix}-{base_name}" if prefix else base_name
 
 
-def _load_core_outputs(prefix: str, output_dir: Path) -> Tuple[pd.DataFrame, pd.DataFrame]:
-    pf_daily_path = output_dir / _with_prefix_name(prefix, "portfolio-daily.csv")
-    pf_total_path = output_dir / _with_prefix_name(prefix, "portfolio-total-daily.csv")
+def _load_core_outputs(prefix: str, output_dir: Path, file_tag: str = "") -> Tuple[pd.DataFrame, pd.DataFrame]:
+    tag_prefix = f"{file_tag}-" if file_tag else ""
+    pf_daily_path = output_dir / _with_prefix_name(prefix, f"{tag_prefix}portfolio-daily.csv")
+    pf_total_path = output_dir / _with_prefix_name(prefix, f"{tag_prefix}portfolio-total-daily.csv")
     if not pf_daily_path.exists():
         raise FileNotFoundError(f"Missing required output file: {pf_daily_path}")
     if not pf_total_path.exists():
@@ -52,6 +54,10 @@ def _load_core_outputs(prefix: str, output_dir: Path) -> Tuple[pd.DataFrame, pd.
 
 
 def _latest_allocation(portfolio_daily: pd.DataFrame) -> pd.DataFrame:
+    if portfolio_daily.empty:
+        return pd.DataFrame(
+            columns=["DATE", "EQUITY", "TYPE", "QUANTITY", "CLOSE", "MARKET_VALUE", "WEIGHT"]
+        )
     p = portfolio_daily.copy(deep=True).sort_values(["DATE", "EQUITY"])
     d_last = p["DATE"].max()
     last = p[p["DATE"] == d_last].copy()
@@ -135,8 +141,21 @@ def _metrics_record(scope: str, ticker: str, variant: str, series: pd.Series, fr
     }
 
 
-def _load_trades(input_dir: Path, prefix: str) -> pd.DataFrame:
-    p = input_dir / _with_prefix_name(prefix, "portfolio-trades.csv")
+def _book_has_meaningful_history(pf_daily: pd.DataFrame, pf_total: pd.DataFrame) -> bool:
+    if pf_total.empty:
+        return False
+    if "POSITIONS_VALUE" in pf_total.columns:
+        pos = pd.to_numeric(pf_total["POSITIONS_VALUE"], errors="coerce").fillna(0.0)
+        if (pos > 0.0).any() and len(pf_total) >= 2:
+            return True
+    if not pf_daily.empty and len(pf_daily) >= 2:
+        return True
+    return False
+
+
+def _load_trades(input_dir: Path, prefix: str, file_tag: str = "") -> pd.DataFrame:
+    tag_prefix = f"{file_tag}-" if file_tag else ""
+    p = input_dir / _with_prefix_name(prefix, f"{tag_prefix}portfolio-trades.csv")
     if not p.exists():
         return pd.DataFrame()
     t = pd.read_csv(p)
@@ -263,9 +282,14 @@ def _compute_strategy_vs_bh_metrics(
     input_dir: Path,
     prefix: str,
     freq: int,
+    book_name: str = "Base",
+    trades_file_tag: str = "",
+    trades_dir: Path | None = None,
 ) -> pd.DataFrame:
     records: List[Dict[str, float | str]] = []
-    trades = _load_trades(input_dir=input_dir, prefix=prefix)
+    if trades_dir is None:
+        trades_dir = input_dir
+    trades = _load_trades(input_dir=trades_dir, prefix=prefix, file_tag=trades_file_tag)
     tickers = sorted(pf_daily["EQUITY"].astype(str).str.upper().unique().tolist())
     for t in tickers:
         strategy, bh = _stock_strategy_vs_bh(pf_daily, t)
@@ -276,13 +300,17 @@ def _compute_strategy_vs_bh_metrics(
         s_pnl, s_ret, b_pnl, b_ret = _stock_window_pnl_return(
             pf_daily=pf_daily, trades=trades, ticker=t
         )
-        rec_s["Window PnL"] = s_pnl
-        rec_b["Window PnL"] = b_pnl
-        rec_s["Window Return"] = s_ret
-        rec_b["Window Return"] = b_ret
-        # Make the headline return flow-aware.
-        rec_s["Cumulative Return"] = s_ret
+        rec_s["Trade PnL"] = s_pnl
+        rec_b["Trade PnL"] = np.nan
+        rec_s["Trade-Based Return"] = s_ret
+        rec_b["Trade-Based Return"] = np.nan
+        # Stock strategy rows mix repeated entries/exits with held-day time series,
+        # so a single cumulative-return headline is misleading. Keep the explicit
+        # trade-based return and leave cumulative return blank for that row.
+        rec_s["Cumulative Return"] = np.nan
         rec_b["Cumulative Return"] = b_ret
+        rec_s["Book"] = book_name
+        rec_b["Book"] = book_name
         records.append(rec_s)
         records.append(rec_b)
     strategy_pf = pd.Series(
@@ -299,9 +327,10 @@ def _compute_strategy_vs_bh_metrics(
         end_v = float(strategy_pf.iloc[-1])
         pnl = end_v - start_v
         ret = (pnl / start_v) if start_v != 0 else np.nan
-        rec["Window PnL"] = pnl
-        rec["Window Return"] = ret
+        rec["Trade PnL"] = pnl
+        rec["Trade-Based Return"] = np.nan
         rec["Cumulative Return"] = ret
+        rec["Book"] = book_name
         records.append(rec)
     if not bh_pf.empty:
         rec = _metrics_record("Portfolio", "ALL", "Buy&Hold", bh_pf, freq=freq)
@@ -309,9 +338,10 @@ def _compute_strategy_vs_bh_metrics(
         end_v = float(bh_pf.iloc[-1])
         pnl = end_v - start_v
         ret = (pnl / start_v) if start_v != 0 else np.nan
-        rec["Window PnL"] = pnl
-        rec["Window Return"] = ret
+        rec["Trade PnL"] = np.nan
+        rec["Trade-Based Return"] = np.nan
         rec["Cumulative Return"] = ret
+        rec["Book"] = book_name
         records.append(rec)
     return pd.DataFrame(records)
 
@@ -322,6 +352,8 @@ def _make_charts(
     pf_daily: pd.DataFrame,
     pf_total: pd.DataFrame,
     input_dir: Path,
+    paper_pf_daily: pd.DataFrame | None = None,
+    paper_pf_total: pd.DataFrame | None = None,
 ) -> List[Path]:
     mpl_cache_dir = ROOT / ".cache" / "matplotlib"
     mpl_cache_dir.mkdir(parents=True, exist_ok=True)
@@ -340,6 +372,12 @@ def _make_charts(
 
     charts_dir.mkdir(parents=True, exist_ok=True)
     made: List[Path] = []
+    base_meaningful = _book_has_meaningful_history(pf_daily=pf_daily, pf_total=pf_total)
+    paper_meaningful = (
+        paper_pf_daily is not None
+        and paper_pf_total is not None
+        and _book_has_meaningful_history(pf_daily=paper_pf_daily, pf_total=paper_pf_total)
+    )
 
     # Portfolio strategy vs buy&hold
     total = pf_total.sort_values("DATE")
@@ -351,14 +389,33 @@ def _make_charts(
     bh_pf = _portfolio_buyhold_baseline(
         pf_daily=pf_daily, pf_total=pf_total, input_dir=input_dir, prefix=prefix
     )
-    if not strategy_pf.empty:
+    if (base_meaningful and not strategy_pf.empty) or paper_meaningful:
         fig, ax = plt.subplots()
-        ax.plot(_cum_return(strategy_pf), label="Portfolio Strategy")
-        if not bh_pf.empty:
+        if base_meaningful and not strategy_pf.empty:
+            ax.plot(_cum_return(strategy_pf), label="Base Strategy")
+        if base_meaningful and not bh_pf.empty:
             common = strategy_pf.index.intersection(bh_pf.index)
-            ax.plot(_cum_return(bh_pf.loc[common]), label="Portfolio Buy&Hold")
+            ax.plot(_cum_return(bh_pf.loc[common]), label="Base Buy&Hold")
+        if paper_meaningful and paper_pf_total is not None and not paper_pf_total.empty:
+            paper_total = paper_pf_total.sort_values("DATE")
+            paper_strategy_pf = pd.Series(
+                pd.to_numeric(paper_total["TOTAL_VALUE"], errors="coerce").values,
+                index=pd.to_datetime(paper_total["DATE"]),
+                name="paper_portfolio_strategy",
+            ).dropna()
+            paper_bh_pf = _portfolio_buyhold_baseline(
+                pf_daily=paper_pf_daily if paper_pf_daily is not None else pf_daily,
+                pf_total=paper_pf_total,
+                input_dir=input_dir,
+                prefix=prefix,
+            )
+            if not paper_strategy_pf.empty:
+                ax.plot(_cum_return(paper_strategy_pf), label="Paper Strategy")
+            if not paper_bh_pf.empty:
+                common = paper_strategy_pf.index.intersection(paper_bh_pf.index)
+                ax.plot(_cum_return(paper_bh_pf.loc[common]), label="Paper Buy&Hold")
         ax.axhline(0.0, color="black", linewidth=1.2)
-        ax.set_title("Portfolio Cumulative Returns: Strategy vs Buy&Hold")
+        ax.set_title("Portfolio Cumulative Returns")
         ax.set_xlabel("Date")
         ax.set_ylabel("Cumulative Return")
         ax.legend()
@@ -369,12 +426,31 @@ def _make_charts(
         made.append(out)
 
         fig, ax = plt.subplots()
-        ax.plot(_drawdown(strategy_pf), label="Portfolio Strategy")
-        if not bh_pf.empty:
+        if base_meaningful and not strategy_pf.empty:
+            ax.plot(_drawdown(strategy_pf), label="Base Strategy")
+        if base_meaningful and not bh_pf.empty:
             common = strategy_pf.index.intersection(bh_pf.index)
-            ax.plot(_drawdown(bh_pf.loc[common]), label="Portfolio Buy&Hold")
+            ax.plot(_drawdown(bh_pf.loc[common]), label="Base Buy&Hold")
+        if paper_meaningful and paper_pf_total is not None and not paper_pf_total.empty:
+            paper_total = paper_pf_total.sort_values("DATE")
+            paper_strategy_pf = pd.Series(
+                pd.to_numeric(paper_total["TOTAL_VALUE"], errors="coerce").values,
+                index=pd.to_datetime(paper_total["DATE"]),
+                name="paper_portfolio_strategy",
+            ).dropna()
+            paper_bh_pf = _portfolio_buyhold_baseline(
+                pf_daily=paper_pf_daily if paper_pf_daily is not None else pf_daily,
+                pf_total=paper_pf_total,
+                input_dir=input_dir,
+                prefix=prefix,
+            )
+            if not paper_strategy_pf.empty:
+                ax.plot(_drawdown(paper_strategy_pf), label="Paper Strategy")
+            if not paper_bh_pf.empty:
+                common = paper_strategy_pf.index.intersection(paper_bh_pf.index)
+                ax.plot(_drawdown(paper_bh_pf.loc[common]), label="Paper Buy&Hold")
         ax.axhline(0.0, color="black", linewidth=1.2)
-        ax.set_title("Portfolio Drawdown: Strategy vs Buy&Hold")
+        ax.set_title("Portfolio Drawdown")
         ax.set_xlabel("Date")
         ax.set_ylabel("Drawdown")
         ax.legend()
@@ -384,13 +460,143 @@ def _make_charts(
         plt.close(fig)
         made.append(out)
 
+        # Single dashboard image with four panels.
+        fig, axes = plt.subplots(2, 2, figsize=(14, 10), squeeze=False)
+
+        ax = axes[0][0]
+        if base_meaningful and not strategy_pf.empty:
+            ax.plot(_cum_return(strategy_pf), label="Base Strategy")
+        if base_meaningful and not bh_pf.empty:
+            common = strategy_pf.index.intersection(bh_pf.index)
+            ax.plot(_cum_return(bh_pf.loc[common]), label="Base Buy&Hold")
+        if paper_meaningful and paper_pf_total is not None and not paper_pf_total.empty:
+            paper_total = paper_pf_total.sort_values("DATE")
+            paper_strategy_pf = pd.Series(
+                pd.to_numeric(paper_total["TOTAL_VALUE"], errors="coerce").values,
+                index=pd.to_datetime(paper_total["DATE"]),
+                name="paper_portfolio_strategy",
+            ).dropna()
+            paper_bh_pf = _portfolio_buyhold_baseline(
+                pf_daily=paper_pf_daily if paper_pf_daily is not None else pf_daily,
+                pf_total=paper_pf_total,
+                input_dir=input_dir,
+                prefix=prefix,
+            )
+            if not paper_strategy_pf.empty:
+                ax.plot(_cum_return(paper_strategy_pf), label="Paper Strategy")
+            if not paper_bh_pf.empty:
+                common = paper_strategy_pf.index.intersection(paper_bh_pf.index)
+                ax.plot(_cum_return(paper_bh_pf.loc[common]), label="Paper Buy&Hold")
+        ax.axhline(0.0, color="black", linewidth=1.0)
+        ax.set_title("Portfolio Cumulative Returns")
+        ax.set_xlabel("Date")
+        ax.set_ylabel("Cumulative Return")
+        ax.legend(fontsize=8)
+
+        ax = axes[0][1]
+        if base_meaningful and not strategy_pf.empty:
+            ax.plot(_drawdown(strategy_pf), label="Base Strategy")
+        if base_meaningful and not bh_pf.empty:
+            common = strategy_pf.index.intersection(bh_pf.index)
+            ax.plot(_drawdown(bh_pf.loc[common]), label="Base Buy&Hold")
+        if paper_meaningful and paper_pf_total is not None and not paper_pf_total.empty:
+            paper_total = paper_pf_total.sort_values("DATE")
+            paper_strategy_pf = pd.Series(
+                pd.to_numeric(paper_total["TOTAL_VALUE"], errors="coerce").values,
+                index=pd.to_datetime(paper_total["DATE"]),
+                name="paper_portfolio_strategy",
+            ).dropna()
+            paper_bh_pf = _portfolio_buyhold_baseline(
+                pf_daily=paper_pf_daily if paper_pf_daily is not None else pf_daily,
+                pf_total=paper_pf_total,
+                input_dir=input_dir,
+                prefix=prefix,
+            )
+            if not paper_strategy_pf.empty:
+                ax.plot(_drawdown(paper_strategy_pf), label="Paper Strategy")
+            if not paper_bh_pf.empty:
+                common = paper_strategy_pf.index.intersection(paper_bh_pf.index)
+                ax.plot(_drawdown(paper_bh_pf.loc[common]), label="Paper Buy&Hold")
+        ax.axhline(0.0, color="black", linewidth=1.0)
+        ax.set_title("Portfolio Drawdown")
+        ax.set_xlabel("Date")
+        ax.set_ylabel("Drawdown")
+        ax.legend(fontsize=8)
+
+        ax = axes[1][0]
+        stock_ticks: List[str] = []
+        if base_meaningful:
+            stock_ticks.extend(sorted(pf_daily["EQUITY"].astype(str).str.upper().unique().tolist()))
+        if paper_meaningful and paper_pf_daily is not None:
+            stock_ticks.extend(sorted(paper_pf_daily["EQUITY"].astype(str).str.upper().unique().tolist()))
+        for t in sorted(set(stock_ticks)):
+            if paper_meaningful and paper_pf_daily is not None:
+                s, b = _stock_strategy_vs_bh(paper_pf_daily, t)
+                if not s.empty:
+                    ax.plot(_cum_return(s), label=f"{t} Strategy")
+                if not b.empty:
+                    ax.plot(_cum_return(b), linestyle="--", label=f"{t} Buy&Hold")
+            elif base_meaningful:
+                s, b = _stock_strategy_vs_bh(pf_daily, t)
+                if not s.empty:
+                    ax.plot(_cum_return(s), label=f"{t} Strategy")
+                if not b.empty:
+                    ax.plot(_cum_return(b), linestyle="--", label=f"{t} Buy&Hold")
+        ax.axhline(0.0, color="black", linewidth=1.0)
+        ax.set_title("Stock Cumulative Returns")
+        ax.set_xlabel("Date")
+        ax.set_ylabel("Cumulative Return")
+        if stock_ticks:
+            ax.legend(fontsize=8)
+
+        ax = axes[1][1]
+        if base_meaningful and not pf_total.empty:
+            base_total = pf_total.sort_values("DATE")
+            ax.plot(
+                pd.to_datetime(base_total["DATE"]),
+                pd.to_numeric(base_total["INVESTED_WEIGHT"], errors="coerce"),
+                label="Base Invested",
+            )
+            ax.plot(
+                pd.to_datetime(base_total["DATE"]),
+                pd.to_numeric(base_total["CASH_WEIGHT"], errors="coerce"),
+                label="Base Cash",
+                linestyle="--",
+            )
+        if paper_meaningful and paper_pf_total is not None and not paper_pf_total.empty:
+            paper_total = paper_pf_total.sort_values("DATE")
+            ax.plot(
+                pd.to_datetime(paper_total["DATE"]),
+                pd.to_numeric(paper_total["INVESTED_WEIGHT"], errors="coerce"),
+                label="Paper Invested",
+            )
+            ax.plot(
+                pd.to_datetime(paper_total["DATE"]),
+                pd.to_numeric(paper_total["CASH_WEIGHT"], errors="coerce"),
+                label="Paper Cash",
+                linestyle="--",
+            )
+        ax.set_title("Invested vs Cash Weight")
+        ax.set_xlabel("Date")
+        ax.set_ylabel("Weight")
+        ax.set_ylim(-0.02, 1.02)
+        ax.legend(fontsize=8)
+
+        fig.suptitle(f"{prefix or 'Portfolio'} Performance Dashboard", fontsize=16, y=0.98)
+        dashboard_out = charts_dir / _with_prefix_name(prefix, "dashboard.png")
+        fig.tight_layout(rect=[0, 0, 1, 0.97])
+        fig.savefig(dashboard_out, dpi=180)
+        plt.close(fig)
+        made.append(dashboard_out)
+
     # Individual stocks grid (strategy vs buy&hold cumulative return)
     stock_series: Dict[str, Tuple[pd.Series, pd.Series]] = {}
-    for t in sorted(pf_daily["EQUITY"].astype(str).str.upper().unique().tolist()):
-        s, b = _stock_strategy_vs_bh(pf_daily, t)
-        if s.empty or b.empty:
-            continue
-        stock_series[t] = (s, b)
+    if base_meaningful:
+        for t in sorted(pf_daily["EQUITY"].astype(str).str.upper().unique().tolist()):
+            s, b = _stock_strategy_vs_bh(pf_daily, t)
+            if s.empty or b.empty:
+                continue
+            stock_series[t] = (s, b)
     tickers = sorted(stock_series.keys())
     if tickers:
         n = len(tickers)
@@ -423,6 +629,22 @@ def _make_charts(
     return made
 
 
+def _open_chart_outputs(charts_dir: Path, paths: List[Path]) -> None:
+    dashboard = next((p for p in paths if p.name.endswith("dashboard.png")), None)
+    target = dashboard if dashboard is not None else (charts_dir if charts_dir.exists() else (paths[0] if paths else None))
+    if target is None:
+        return
+    try:
+        if sys.platform == "darwin":
+            subprocess.Popen(["open", str(target)])
+        elif os.name == "nt":
+            os.startfile(str(target))  # type: ignore[attr-defined]
+        elif sys.platform.startswith("linux"):
+            subprocess.Popen(["xdg-open", str(target)])
+    except Exception:
+        pass
+
+
 @app.command()
 def main(
     prefix: str = typer.Option("", "--prefix", help="Portfolio prefix, e.g. pf1"),
@@ -447,13 +669,52 @@ def main(
     out_dir = (ROOT / output_dir).resolve() if not Path(output_dir).is_absolute() else Path(output_dir)
     in_dir = (ROOT / input_dir).resolve() if not Path(input_dir).is_absolute() else Path(input_dir)
 
-    pf_daily, pf_total = _load_core_outputs(prefix=prefix, output_dir=out_dir)
-    metrics_df = _compute_strategy_vs_bh_metrics(
-        pf_daily=pf_daily, pf_total=pf_total, input_dir=in_dir, prefix=prefix, freq=freq
-    )
+    pf_daily, pf_total = _load_core_outputs(prefix=prefix, output_dir=out_dir, file_tag="")
+    frames: List[pd.DataFrame] = []
+    if _book_has_meaningful_history(pf_daily=pf_daily, pf_total=pf_total):
+        frames.append(
+            _compute_strategy_vs_bh_metrics(
+                pf_daily=pf_daily,
+                pf_total=pf_total,
+                input_dir=in_dir,
+                prefix=prefix,
+                freq=freq,
+                book_name="Base",
+                trades_file_tag="",
+            )
+        )
+    paper_pf_daily = None
+    paper_pf_total = None
+    paper_daily_path = out_dir / _with_prefix_name(prefix, "paper-portfolio-daily.csv")
+    paper_total_path = out_dir / _with_prefix_name(prefix, "paper-portfolio-total-daily.csv")
+    if paper_daily_path.exists() and paper_total_path.exists():
+        paper_pf_daily, paper_pf_total = _load_core_outputs(prefix=prefix, output_dir=out_dir, file_tag="paper")
+        frames.append(
+            _compute_strategy_vs_bh_metrics(
+                pf_daily=paper_pf_daily,
+                pf_total=paper_pf_total,
+                input_dir=in_dir,
+                prefix=prefix,
+                freq=freq,
+                book_name="Paper",
+                trades_file_tag="paper",
+                trades_dir=out_dir,
+            )
+        )
+    metrics_df = pd.concat(frames, ignore_index=True)
     if metrics_df.empty:
         raise ValueError("No metrics generated. Check input/output data coverage.")
-    alloc = _latest_allocation(pf_daily)
+    alloc_frames: List[pd.DataFrame] = []
+    base_alloc = _latest_allocation(pf_daily)
+    if not base_alloc.empty:
+        alloc_frames.append(base_alloc.assign(Book="Base"))
+    if paper_pf_daily is not None:
+        paper_alloc = _latest_allocation(paper_pf_daily)
+        if not paper_alloc.empty:
+            alloc_frames.append(paper_alloc.assign(Book="Paper"))
+    alloc = pd.concat(alloc_frames, ignore_index=True) if alloc_frames else pd.DataFrame(
+        columns=["DATE", "EQUITY", "TYPE", "QUANTITY", "CLOSE", "MARKET_VALUE", "WEIGHT", "Book"]
+    )
 
     metrics_path = out_dir / _with_prefix_name(prefix, "strategy-vs-buyhold-metrics.csv")
     alloc_path = out_dir / _with_prefix_name(prefix, "allocation-latest.csv")
@@ -473,10 +734,13 @@ def main(
             pf_daily=pf_daily,
             pf_total=pf_total,
             input_dir=in_dir,
+            paper_pf_daily=paper_pf_daily,
+            paper_pf_total=paper_pf_total,
         )
         typer.echo("Saved charts:")
         for p in paths:
             typer.echo(f"  - {p}")
+        _open_chart_outputs(charts_dir=charts_dir, paths=paths)
 
 
 if __name__ == "__main__":

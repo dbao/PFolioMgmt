@@ -46,7 +46,7 @@ FinQuant.egg-info/*
 __pycache__/
 *.pyc
 .DS_Store
-data/input_data/*.pkl
+data/input_data/*
 data/output_data/*
 tex/*
 data/logs/*

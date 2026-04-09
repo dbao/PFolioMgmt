@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 from httpx import HTTPStatusError
 from typing import List, Callable, Dict, Union, Any, Tuple
 from .chat import LongerThanContextError
+from .signal_model import compute_signal_score
 from .prompts import (
     short_memory_id_desc,
     mid_memory_id_desc,
@@ -22,10 +23,10 @@ from .prompts import (
     test_prompt,
     test_trade_reason_summary,
     test_memory_id_extract_prompt,
-    test_invest_action_choice,
     test_investment_info_prefix,
     test_sentiment_explanation,
     test_momentum_explanation,
+    get_horizon_config,
 )
 
 try:
@@ -110,6 +111,9 @@ def _train_reflection_factory(
             ...,
             description=train_trade_reason_summary,
         )
+        bullishness: float = Field(..., ge=-1.0, le=1.0)
+        confidence: float = Field(..., ge=0.0, le=1.0)
+        risk: float = Field(..., ge=0.0, le=1.0)
 
     return InvestInfo
 
@@ -126,15 +130,13 @@ def _test_reflection_factory(
     ReflectionMem = _test_memory_factory("reflection-level", reflection_id_list)
 
     class InvestInfo(BaseModel):
-        investment_decision: str = Field(
-            ...,
-            description=test_invest_action_choice,
-            validators=_maybe_validators(choices=["buy", "sell", "hold"]),
-        )
         summary_reason: str = Field(
             ...,
             description=test_trade_reason_summary,
         )
+        bullishness: float = Field(..., ge=-1.0, le=1.0)
+        confidence: float = Field(..., ge=0.0, le=1.0)
+        risk: float = Field(..., ge=0.0, le=1.0)
         if short_id_list:
             short_memory_index: List[ShortMem] = Field(
                 ...,
@@ -246,7 +248,10 @@ def _delete_placeholder_info(validated_output: Dict[str, Any]) -> Dict[str, Any]
 
 
 def _render_prompt_for_log(
-    prompt_template: str, investment_info: str, response_model: Any
+    prompt_template: str,
+    investment_info: str,
+    response_model: Any,
+    prompt_params: Dict[str, Any],
 ) -> str:
     """Render prompt placeholders for logging/debugging.
 
@@ -256,6 +261,8 @@ def _render_prompt_for_log(
     - ${gr.complete_json_suffix_v2}
     """
     rendered = prompt_template.replace("${investment_info}", investment_info)
+    for key, value in prompt_params.items():
+        rendered = rendered.replace(f"${{{key}}}", str(value))
 
     if hasattr(response_model, "model_json_schema"):
         schema = response_model.model_json_schema()
@@ -290,10 +297,45 @@ def _add_momentum_info(momentum: int, investment_info: str) -> str:
     return investment_info
 
 
+def _format_market_context_info(market_context: Union[Dict[str, Any], None]) -> str:
+    if not market_context:
+        return ""
+
+    def _fmt_row(label: str, row: Dict[str, Any]) -> str:
+        if not row:
+            return ""
+        open_price = row.get("open")
+        close_price = row.get("close")
+        high_price = row.get("high")
+        low_price = row.get("low")
+        volume = row.get("volume")
+        parts = [f"{label}({row.get('symbol', label)})"]
+        if open_price is not None and close_price is not None and open_price != 0:
+            intraday_ret = (close_price - open_price) / open_price
+            parts.append(f"open={open_price:.2f}")
+            parts.append(f"close={close_price:.2f}")
+            parts.append(f"intraday_ret={intraday_ret:.4f}")
+        if high_price is not None:
+            parts.append(f"high={high_price:.2f}")
+        if low_price is not None:
+            parts.append(f"low={low_price:.2f}")
+        if volume is not None:
+            parts.append(f"volume={float(volume):.0f}")
+        return "; ".join(parts)
+
+    benchmark_line = _fmt_row("Market index", market_context.get("benchmark", {}))
+    vix_line = _fmt_row("Volatility index", market_context.get("vix", {}))
+    lines = [line for line in [benchmark_line, vix_line] if line]
+    if not lines:
+        return ""
+    return "Market context:\n" + "\n".join(lines) + "\n\n"
+
+
 def _train_response_model_invest_info(
     cur_date: date,
     symbol: str,
-    future_record: Dict[str, float | str],
+    future_record: float,
+    target_horizon_days: int,
     short_memory: List[str],
     short_memory_id: List[int],
     mid_memory: List[str],
@@ -302,6 +344,7 @@ def _train_response_model_invest_info(
     long_memory_id: List[int],
     reflection_memory: List[str],
     reflection_memory_id: List[int],
+    market_context_summary: Union[str, None] = None,
 ):
     # pydantic reflection model
     response_model = _train_reflection_factory(
@@ -312,8 +355,13 @@ def _train_response_model_invest_info(
     )
     # investment info + memories
     investment_info = train_investment_info_prefix.format(
-        cur_date=cur_date, symbol=symbol, future_record=future_record
+        cur_date=cur_date,
+        symbol=symbol,
+        target_horizon_days=target_horizon_days,
+        future_record=f"{future_record:.4f}",
     )
+    if market_context_summary:
+        investment_info += market_context_summary
     if short_memory:
         investment_info += "The short-term information:\n"
         investment_info += "\n".join(
@@ -345,6 +393,7 @@ def _train_response_model_invest_info(
 def _test_response_model_invest_info(
     cur_date: date,
     symbol: str,
+    target_horizon_days: int,
     short_memory: List[str],
     short_memory_id: List[int],
     mid_memory: List[str],
@@ -353,6 +402,7 @@ def _test_response_model_invest_info(
     long_memory_id: List[int],
     reflection_memory: List[str],
     reflection_memory_id: List[int],
+    market_context_summary: Union[str, None] = None,
     momentum: Union[int, None] = None,
     technical_indicators: Union[str, None] = None,
 ):
@@ -365,8 +415,10 @@ def _test_response_model_invest_info(
     )
     # investment info + memories
     investment_info = test_investment_info_prefix.format(
-        symbol=symbol, cur_date=cur_date
+        symbol=symbol, cur_date=cur_date, target_horizon_days=target_horizon_days
     )
+    if market_context_summary:
+        investment_info += market_context_summary
     if short_memory:
         investment_info += "The short-term information:\n"
         investment_info += "\n".join(
@@ -392,7 +444,7 @@ def _test_response_model_invest_info(
             [f"{i[0]}. {i[1].strip()}" for i in zip(reflection_memory_id, reflection_memory)]
         )
         investment_info += "\n\n"
-    if momentum:
+    if momentum is not None:
         investment_info += test_momentum_explanation
         investment_info = _add_momentum_info(momentum, investment_info)
         investment_info += "\n\n"
@@ -408,10 +460,11 @@ def trading_reflection(
     symbol: str,
     run_mode: RunMode,
     logger: logging.Logger,
+    target_horizon_days: int = 20,
     momentum: Union[int, None] = None,
     log_prompt: bool = False,
     technical_indicators: Union[str, None] = None,
-    future_record: Union[Dict[str, float | str], None] = None,
+    future_record: Union[float, None] = None,
     short_memory: Union[List[str], None] = None,
     short_memory_id: Union[List[int], None] = None,
     mid_memory: Union[List[str], None] = None,
@@ -420,7 +473,16 @@ def trading_reflection(
     long_memory_id: Union[List[int], None] = None,
     reflection_memory: Union[List[str], None] = None,
     reflection_memory_id: Union[List[int], None] = None,
+    market_context: Union[Dict[str, Any], None] = None,
 ) -> Dict[str, Any]:
+    horizon_config = get_horizon_config(target_horizon_days)
+    prompt_params = {
+        "target_horizon_days": target_horizon_days,
+        "horizon_task_phrase": horizon_config["horizon_task_phrase"],
+        "horizon_guidance_block": horizon_config["horizon_guidance_block"],
+        "conflict_resolution_rule": horizon_config["conflict_resolution_rule"],
+    }
+    market_context_summary = _format_market_context_info(market_context)
     # format memories
     (
         short_memory,
@@ -447,6 +509,7 @@ def trading_reflection(
             cur_date=cur_date,
             symbol=symbol,
             future_record=future_record,  # type: ignore
+            target_horizon_days=target_horizon_days,
             short_memory=short_memory,
             short_memory_id=short_memory_id,
             mid_memory=mid_memory,
@@ -455,12 +518,14 @@ def trading_reflection(
             long_memory_id=long_memory_id,
             reflection_memory=reflection_memory,
             reflection_memory_id=reflection_memory_id,
+            market_context_summary=market_context_summary,
         )
         cur_prompt = train_prompt
     else:
         response_model, investment_info = _test_response_model_invest_info(
             cur_date=cur_date,
             symbol=symbol,
+            target_horizon_days=target_horizon_days,
             short_memory=short_memory,
             short_memory_id=short_memory_id,
             mid_memory=mid_memory,
@@ -469,6 +534,7 @@ def trading_reflection(
             long_memory_id=long_memory_id,
             reflection_memory=reflection_memory,
             reflection_memory_id=reflection_memory_id,
+            market_context_summary=market_context_summary,
             momentum=momentum,
             technical_indicators=technical_indicators,
         )
@@ -484,6 +550,7 @@ def trading_reflection(
             prompt_template=cur_prompt,
             investment_info=investment_info,
             response_model=response_model,
+            prompt_params=prompt_params,
         )
         with open(prompt_log_path, "a", encoding="utf-8") as pf:
             pf.write(f"=== {run_mode.name} {cur_date} ===\n")
@@ -504,7 +571,7 @@ def trading_reflection(
         # , validated_output
         validated_outcomes = guard(
             endpoint_func,
-            prompt_params={"investment_info": investment_info},
+            prompt_params={"investment_info": investment_info, **prompt_params},
             num_reasks=1,
         )
         logger.info("Guardrails Raw LLM Outputs")
@@ -517,15 +584,35 @@ def trading_reflection(
             not isinstance(validated_outcomes.validated_output, dict)
         ):
             logger.info(f"reflection failed for {symbol}")
-            if run_mode == RunMode.Train:
-                return {"summary_reason": validated_outcomes.__dict__['reask'].__dict__['fail_results'][0].__dict__['error_message'], "short_memory_index": None, "middle_memory_index": None, "long_memory_index": None, "reflection_memory_index": None}
-            else:
-                return {"investment_decision" : "hold", "summary_reason": validated_outcomes.__dict__['reask'].__dict__['fail_results'][0].__dict__['error_message'], "short_memory_index": None, "middle_memory_index": None, "long_memory_index": None, "reflection_memory_index": None}
-        return _delete_placeholder_info(validated_outcomes.validated_output)
+            error_message = (
+                validated_outcomes.__dict__["reask"]
+                .__dict__["fail_results"][0]
+                .__dict__["error_message"]
+            )
+            return {
+                "summary_reason": error_message,
+                "bullishness": 0.0,
+                "confidence": 0.0,
+                "risk": 1.0,
+                "signal_score": 0.0,
+                "short_memory_index": None,
+                "middle_memory_index": None,
+                "long_memory_index": None,
+                "reflection_memory_index": None,
+            }
+        validated_output = _delete_placeholder_info(validated_outcomes.validated_output)
+        validated_output["signal_score"] = compute_signal_score(validated_output)
+        return validated_output
 
     except Exception as e:
         if isinstance(e.__context__, LongerThanContextError):
             raise LongerThanContextError from e
         logger.info("Wrong again!!!!!")
         logger.error(e)
-        return _delete_placeholder_info({})
+        return {
+            "summary_reason": "",
+            "bullishness": 0.0,
+            "confidence": 0.0,
+            "risk": 1.0,
+            "signal_score": 0.0,
+        }

@@ -3,7 +3,7 @@ from pprint import pprint
 import typer
 import pathlib
 import sys
-from typing import Optional, Annotated
+from typing import Optional, Annotated, Any, Dict
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -22,6 +22,62 @@ def _extract_market_data_dict(obj):
     raise TypeError(
         "Unsupported pickle payload for type=1. Expected dict or object with 'env_data'."
     )
+
+
+def _format_day_summary(day: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a compact, human-friendly market-data summary for one date."""
+    out: Dict[str, Any] = {}
+    for field in ["open", "high", "low", "close", "volume", "price"]:
+        bucket = day.get(field, {})
+        if bucket:
+            out[field] = bucket
+
+    filing_k = day.get("filing_k", {})
+    filing_q = day.get("filing_q", {})
+    news = day.get("news", {})
+    if filing_k:
+        out["filing_k"] = {k: f"<{len(str(v))} chars>" for k, v in filing_k.items()}
+    if filing_q:
+        out["filing_q"] = {k: f"<{len(str(v))} chars>" for k, v in filing_q.items()}
+    if news:
+        out["news"] = {
+            k: [str(item)[:100] for item in v[:3]] if isinstance(v, list) else v
+            for k, v in news.items()
+        }
+
+    market_context = day.get("market_context", {})
+    if market_context:
+        out["market_context"] = market_context
+
+    yahoo_meta = day.get("yahoo_meta", {})
+    if yahoo_meta:
+        out["yahoo_meta"] = yahoo_meta
+
+    return out
+
+
+def _print_market_context(days: Dict[Any, Dict[str, Any]]) -> None:
+    print("===== Market Context =====")
+    for k, day in days.items():
+        ctx = day.get("market_context", {})
+        if not ctx:
+            continue
+        print(f"{k}")
+        pprint(ctx, indent=1)
+
+
+def _print_yahoo_meta(days: Dict[Any, Dict[str, Any]]) -> None:
+    print("===== Yahoo Metadata =====")
+    seen = False
+    for k, day in days.items():
+        meta = day.get("yahoo_meta", {})
+        if not meta:
+            continue
+        seen = True
+        print(f"{k}")
+        pprint(meta, indent=1)
+    if not seen:
+        print("No yahoo_meta found.")
 
 @app.command()
 def main(
@@ -45,6 +101,22 @@ def main(
             help="Preview this many characters from each filing",
         ),
     ] = 100,
+    show_market_context: Annotated[
+        bool,
+        typer.Option(
+            "--show-market-context",
+            help="Show benchmark/VIX market context for the selected entries.",
+            is_flag=True,
+        ),
+    ] = False,
+    show_yahoo_meta: Annotated[
+        bool,
+        typer.Option(
+            "--show-yahoo-meta",
+            help="Show Yahoo metadata snapshots for the selected entries.",
+            is_flag=True,
+        ),
+    ] = False,
     type: Annotated[
         int,
         typer.Option(..., "--type", "-t", help="Pickle file type: 1 for market data, 2 for agent output"),
@@ -69,11 +141,17 @@ def main(
         print(f"Data Entries: {len(keys)}")
 
         items = dict(list(data.items())[-count:])
-        items_fmt = {
-            (k.isoformat() if hasattr(k, "isoformat") else k): v
-            for k, v in items.items()
-        }
+        items_fmt = {}
+        for k, v in items.items():
+            k_fmt = k.isoformat() if hasattr(k, "isoformat") else k
+            items_fmt[k_fmt] = _format_day_summary(v)
         pprint(items_fmt, indent=1)
+
+        if show_market_context:
+            _print_market_context(items_fmt)
+
+        if show_yahoo_meta:
+            _print_yahoo_meta(items_fmt)
 
         if list_filings:
             filing_dates = []
@@ -96,7 +174,7 @@ def main(
                     for sym, text in filing_k.items():
                         preview = text[:filing_preview_chars].strip()
                         print(f"  10-K {sym}: {preview}")
-                print(f"Total filing dates: {len(filing_dates)}")
+            print(f"Total filing dates: {len(filing_dates)}")
 
         print("===== End of Input Data =====")
 
