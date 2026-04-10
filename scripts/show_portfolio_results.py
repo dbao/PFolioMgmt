@@ -14,10 +14,11 @@ Outputs:
 from __future__ import annotations
 
 import os
+import pickle
 import subprocess
 import sys
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -36,6 +37,23 @@ app = typer.Typer()
 def _with_prefix_name(prefix: str, base_name: str) -> str:
     prefix = str(prefix).strip()
     return f"{prefix}-{base_name}" if prefix else base_name
+
+
+def _ticker_pickle_path(input_dir: Path, ticker: str, prefix: str = "") -> Optional[Path]:
+    ticker_u = str(ticker).strip().upper()
+    prefix_norm = str(prefix).strip()
+    candidate_names = [
+        f"equity-data-{ticker_u.lower()}.pkl",
+        f"{prefix_norm}-equity-data-{ticker_u.lower()}.pkl" if prefix_norm else "",
+        f"equity_data_{ticker_u.lower()}.pkl",
+        f"{prefix_norm}-equity_data_{ticker_u.lower()}.pkl" if prefix_norm else "",
+    ]
+    candidate_names = [name for name in candidate_names if name]
+    for name in candidate_names:
+        p = input_dir / name
+        if p.exists():
+            return p
+    return None
 
 
 def _load_core_outputs(prefix: str, output_dir: Path, file_tag: str = "") -> Tuple[pd.DataFrame, pd.DataFrame]:
@@ -151,6 +169,67 @@ def _book_has_meaningful_history(pf_daily: pd.DataFrame, pf_total: pd.DataFrame)
     if not pf_daily.empty and len(pf_daily) >= 2:
         return True
     return False
+
+
+def _portfolio_benchmark_series(
+    pf_daily: pd.DataFrame,
+    pf_total: pd.DataFrame,
+    input_dir: Path,
+    prefix: str,
+) -> Tuple[str, pd.Series]:
+    if pf_total.empty or pf_daily.empty:
+        return ("BENCHMARK", pd.Series(dtype=float))
+    tickers = sorted(pf_daily["EQUITY"].astype(str).str.strip().str.upper().unique().tolist())
+    dates = pd.DatetimeIndex(pd.to_datetime(pf_total["DATE"]))
+    start_value = float(pd.to_numeric(pf_total["TOTAL_VALUE"], errors="coerce").iloc[0])
+    for ticker in tickers:
+        pkl_path = _ticker_pickle_path(input_dir=input_dir, ticker=ticker, prefix=prefix)
+        if pkl_path is None:
+            continue
+        try:
+            with open(pkl_path, "rb") as f:
+                env = pickle.load(f)
+        except Exception:
+            continue
+        if not isinstance(env, dict):
+            continue
+        rows: List[Tuple[pd.Timestamp, float]] = []
+        benchmark_symbol = "BENCHMARK"
+        for k, day in env.items():
+            try:
+                dt = pd.Timestamp(k)
+            except Exception:
+                continue
+            if not isinstance(day, dict):
+                continue
+            market_context = day.get("market_context") or {}
+            benchmark = market_context.get("benchmark") or {}
+            if not isinstance(benchmark, dict):
+                continue
+            close_px = benchmark.get("close")
+            if close_px is None:
+                continue
+            benchmark_symbol = str(benchmark.get("symbol") or benchmark_symbol).strip().upper()
+            try:
+                rows.append((dt, float(close_px)))
+            except Exception:
+                continue
+        if not rows:
+            continue
+        bench_df = (
+            pd.DataFrame(rows, columns=["DATE", "CLOSE"])
+            .drop_duplicates(subset=["DATE"], keep="last")
+            .sort_values("DATE")
+        )
+        bench_series = pd.Series(bench_df["CLOSE"].values, index=pd.DatetimeIndex(bench_df["DATE"]))
+        bench_series = bench_series.reindex(dates, method="ffill").dropna()
+        if bench_series.empty:
+            continue
+        return (
+            benchmark_symbol,
+            pd.Series(start_value * (bench_series / float(bench_series.iloc[0])), index=bench_series.index),
+        )
+    return ("BENCHMARK", pd.Series(dtype=float))
 
 
 def _load_trades(input_dir: Path, prefix: str, file_tag: str = "") -> pd.DataFrame:
@@ -343,6 +422,21 @@ def _compute_strategy_vs_bh_metrics(
         rec["Cumulative Return"] = ret
         rec["Book"] = book_name
         records.append(rec)
+    benchmark_symbol, benchmark_pf = _portfolio_benchmark_series(
+        pf_daily=pf_daily,
+        pf_total=pf_total,
+        input_dir=input_dir,
+        prefix=prefix,
+    )
+    if not benchmark_pf.empty:
+        rec = _metrics_record("Portfolio", benchmark_symbol, "Benchmark", benchmark_pf, freq=freq)
+        start_v = float(benchmark_pf.iloc[0])
+        end_v = float(benchmark_pf.iloc[-1])
+        rec["Trade PnL"] = np.nan
+        rec["Trade-Based Return"] = np.nan
+        rec["Cumulative Return"] = (end_v - start_v) / start_v if start_v != 0 else np.nan
+        rec["Book"] = book_name
+        records.append(rec)
     return pd.DataFrame(records)
 
 
@@ -389,6 +483,9 @@ def _make_charts(
     bh_pf = _portfolio_buyhold_baseline(
         pf_daily=pf_daily, pf_total=pf_total, input_dir=input_dir, prefix=prefix
     )
+    base_benchmark_symbol, base_benchmark_pf = _portfolio_benchmark_series(
+        pf_daily=pf_daily, pf_total=pf_total, input_dir=input_dir, prefix=prefix
+    )
     if (base_meaningful and not strategy_pf.empty) or paper_meaningful:
         fig, ax = plt.subplots()
         if base_meaningful and not strategy_pf.empty:
@@ -396,6 +493,9 @@ def _make_charts(
         if base_meaningful and not bh_pf.empty:
             common = strategy_pf.index.intersection(bh_pf.index)
             ax.plot(_cum_return(bh_pf.loc[common]), label="Base Buy&Hold")
+        if base_meaningful and not base_benchmark_pf.empty:
+            common = strategy_pf.index.intersection(base_benchmark_pf.index)
+            ax.plot(_cum_return(base_benchmark_pf.loc[common]), label=f"Base {base_benchmark_symbol}")
         if paper_meaningful and paper_pf_total is not None and not paper_pf_total.empty:
             paper_total = paper_pf_total.sort_values("DATE")
             paper_strategy_pf = pd.Series(
@@ -409,11 +509,20 @@ def _make_charts(
                 input_dir=input_dir,
                 prefix=prefix,
             )
+            paper_benchmark_symbol, paper_benchmark_pf = _portfolio_benchmark_series(
+                pf_daily=paper_pf_daily if paper_pf_daily is not None else pf_daily,
+                pf_total=paper_pf_total,
+                input_dir=input_dir,
+                prefix=prefix,
+            )
             if not paper_strategy_pf.empty:
                 ax.plot(_cum_return(paper_strategy_pf), label="Paper Strategy")
             if not paper_bh_pf.empty:
                 common = paper_strategy_pf.index.intersection(paper_bh_pf.index)
                 ax.plot(_cum_return(paper_bh_pf.loc[common]), label="Paper Buy&Hold")
+            if not paper_benchmark_pf.empty:
+                common = paper_strategy_pf.index.intersection(paper_benchmark_pf.index)
+                ax.plot(_cum_return(paper_benchmark_pf.loc[common]), label=f"Paper {paper_benchmark_symbol}")
         ax.axhline(0.0, color="black", linewidth=1.2)
         ax.set_title("Portfolio Cumulative Returns")
         ax.set_xlabel("Date")
@@ -431,6 +540,9 @@ def _make_charts(
         if base_meaningful and not bh_pf.empty:
             common = strategy_pf.index.intersection(bh_pf.index)
             ax.plot(_drawdown(bh_pf.loc[common]), label="Base Buy&Hold")
+        if base_meaningful and not base_benchmark_pf.empty:
+            common = strategy_pf.index.intersection(base_benchmark_pf.index)
+            ax.plot(_drawdown(base_benchmark_pf.loc[common]), label=f"Base {base_benchmark_symbol}")
         if paper_meaningful and paper_pf_total is not None and not paper_pf_total.empty:
             paper_total = paper_pf_total.sort_values("DATE")
             paper_strategy_pf = pd.Series(
@@ -444,11 +556,20 @@ def _make_charts(
                 input_dir=input_dir,
                 prefix=prefix,
             )
+            paper_benchmark_symbol, paper_benchmark_pf = _portfolio_benchmark_series(
+                pf_daily=paper_pf_daily if paper_pf_daily is not None else pf_daily,
+                pf_total=paper_pf_total,
+                input_dir=input_dir,
+                prefix=prefix,
+            )
             if not paper_strategy_pf.empty:
                 ax.plot(_drawdown(paper_strategy_pf), label="Paper Strategy")
             if not paper_bh_pf.empty:
                 common = paper_strategy_pf.index.intersection(paper_bh_pf.index)
                 ax.plot(_drawdown(paper_bh_pf.loc[common]), label="Paper Buy&Hold")
+            if not paper_benchmark_pf.empty:
+                common = paper_strategy_pf.index.intersection(paper_benchmark_pf.index)
+                ax.plot(_drawdown(paper_benchmark_pf.loc[common]), label=f"Paper {paper_benchmark_symbol}")
         ax.axhline(0.0, color="black", linewidth=1.2)
         ax.set_title("Portfolio Drawdown")
         ax.set_xlabel("Date")
@@ -469,6 +590,9 @@ def _make_charts(
         if base_meaningful and not bh_pf.empty:
             common = strategy_pf.index.intersection(bh_pf.index)
             ax.plot(_cum_return(bh_pf.loc[common]), label="Base Buy&Hold")
+        if base_meaningful and not base_benchmark_pf.empty:
+            common = strategy_pf.index.intersection(base_benchmark_pf.index)
+            ax.plot(_cum_return(base_benchmark_pf.loc[common]), label=f"Base {base_benchmark_symbol}")
         if paper_meaningful and paper_pf_total is not None and not paper_pf_total.empty:
             paper_total = paper_pf_total.sort_values("DATE")
             paper_strategy_pf = pd.Series(
@@ -482,11 +606,20 @@ def _make_charts(
                 input_dir=input_dir,
                 prefix=prefix,
             )
+            paper_benchmark_symbol, paper_benchmark_pf = _portfolio_benchmark_series(
+                pf_daily=paper_pf_daily if paper_pf_daily is not None else pf_daily,
+                pf_total=paper_pf_total,
+                input_dir=input_dir,
+                prefix=prefix,
+            )
             if not paper_strategy_pf.empty:
                 ax.plot(_cum_return(paper_strategy_pf), label="Paper Strategy")
             if not paper_bh_pf.empty:
                 common = paper_strategy_pf.index.intersection(paper_bh_pf.index)
                 ax.plot(_cum_return(paper_bh_pf.loc[common]), label="Paper Buy&Hold")
+            if not paper_benchmark_pf.empty:
+                common = paper_strategy_pf.index.intersection(paper_benchmark_pf.index)
+                ax.plot(_cum_return(paper_benchmark_pf.loc[common]), label=f"Paper {paper_benchmark_symbol}")
         ax.axhline(0.0, color="black", linewidth=1.0)
         ax.set_title("Portfolio Cumulative Returns")
         ax.set_xlabel("Date")
@@ -499,6 +632,9 @@ def _make_charts(
         if base_meaningful and not bh_pf.empty:
             common = strategy_pf.index.intersection(bh_pf.index)
             ax.plot(_drawdown(bh_pf.loc[common]), label="Base Buy&Hold")
+        if base_meaningful and not base_benchmark_pf.empty:
+            common = strategy_pf.index.intersection(base_benchmark_pf.index)
+            ax.plot(_drawdown(base_benchmark_pf.loc[common]), label=f"Base {base_benchmark_symbol}")
         if paper_meaningful and paper_pf_total is not None and not paper_pf_total.empty:
             paper_total = paper_pf_total.sort_values("DATE")
             paper_strategy_pf = pd.Series(
@@ -512,11 +648,20 @@ def _make_charts(
                 input_dir=input_dir,
                 prefix=prefix,
             )
+            paper_benchmark_symbol, paper_benchmark_pf = _portfolio_benchmark_series(
+                pf_daily=paper_pf_daily if paper_pf_daily is not None else pf_daily,
+                pf_total=paper_pf_total,
+                input_dir=input_dir,
+                prefix=prefix,
+            )
             if not paper_strategy_pf.empty:
                 ax.plot(_drawdown(paper_strategy_pf), label="Paper Strategy")
             if not paper_bh_pf.empty:
                 common = paper_strategy_pf.index.intersection(paper_bh_pf.index)
                 ax.plot(_drawdown(paper_bh_pf.loc[common]), label="Paper Buy&Hold")
+            if not paper_benchmark_pf.empty:
+                common = paper_strategy_pf.index.intersection(paper_benchmark_pf.index)
+                ax.plot(_drawdown(paper_benchmark_pf.loc[common]), label=f"Paper {paper_benchmark_symbol}")
         ax.axhline(0.0, color="black", linewidth=1.0)
         ax.set_title("Portfolio Drawdown")
         ax.set_xlabel("Date")

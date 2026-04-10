@@ -51,6 +51,7 @@ data/output_data/*
 tex/*
 data/logs/*
 data/model/*
+.cache/*
 
 # Backups
 *.bak
